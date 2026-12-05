@@ -86,6 +86,7 @@ folder upwards that holds `crgp.toml`, then the current folder.
 | `crgp review apply ID` | Apply a proposal (steward only) |
 | `crgp review reject ID` | Reject a proposal (steward only) |
 | `crgp review sweep` | Supersede stalled proposals whose patch no longer applies (steward only) |
+| `crgp review recover` | Recover from an interrupted apply recorded in the journal (steward only) |
 | `crgp serve` | Run the MCP server over stdio |
 
 ### What `check` validates
@@ -95,8 +96,8 @@ Errors (exit 1):
 * a file in the topics, projects or archive folder that breaks its naming rule;
 * a missing index or orchestration file;
 * an index with no routing table;
-* a symbolic link, a file that is not valid UTF-8, or a file over `max_file_bytes`
-  anywhere in the context;
+* a symbolic link, a file with more than one hard link, a file that is not valid UTF-8,
+  or a file over `max_file_bytes` anywhere in the context;
 * missing or malformed frontmatter, a missing or unknown key, or a `kind` that does not
   match the file's folder;
 * a `last_verified` that is not `YYYY-MM-DD` or lies in the future;
@@ -148,7 +149,22 @@ is the index plus every file it names.
    marked `superseded` by `crgp review sweep`, which also runs whenever `review` or
    `propose` runs. A proposal that cannot be read is reported and left as it is.
 
-Every state change records a `decided` timestamp. Applied and rejected records are
+`crgp review recover` restores the files an interrupted apply touched from its backups,
+or finishes recording an apply that had committed but not yet been archived.
+
+Every state change records a `decided` timestamp.
+
+### Concurrent writers
+
+`crgp` serialises its own decisions with a lock in the state folder, and it detects
+edits by other writers: immediately before it replaces a file it checks that the file
+and the folder holding it are still the ones the proposal was reviewed against, and it
+never replaces a file that another writer has created. It cannot make other editors
+atomic, though. Do not edit the context while an apply runs.
+
+The state folder must sit on a local filesystem. `crgp` locks it with `flock`, which is
+advisory on macOS, and NFS can be configured so that locks are local to each client, so
+state shared over a network filesystem is not supported. Applied and rejected records are
 copied to the state folder's archive.
 
 ## Configuration
@@ -181,11 +197,14 @@ banned_chars = []
 * Paths are relative to the context root. `state` may also be absolute or start with
   `~`; it holds proposals, backups, the apply journal and the archive of decided
   proposals. No part of its path may be a symbolic link.
-* `crgp` never follows a symbolic link inside the context, and never reads the state
-  folder as part of the context.
+* `crgp` never follows a symbolic link inside the context, never reads or writes a file
+  with more than one hard link, and never reads the state folder as part of the context,
+  whatever name it is reached by.
 * `max_file_bytes` caps every file `crgp` reads or proposes; `max_amendment_bytes` caps
   the total size of one proposal; `max_files` caps how many files a context may hold;
-  `max_waiting_proposals` caps how many proposals may wait at once.
+  `max_waiting_proposals` caps how many proposals may wait at once. A proposal's
+  summary may be at most 512 KiB, and `crgp` refuses a proposal before publishing it if
+  any of its files would exceed what a reviewer's command can read.
 * `stall_days` and `freshness_days` must lie between 0 and 36,500.
 * `banned_chars` is a per-context house rule, written as code points. For example,
   `banned_chars = ["U+2013", "U+2014"]` bans en and em dashes.
@@ -262,7 +281,9 @@ cargo test
 
 CI runs the same three steps on Linux and macOS for every push and pull request, plus
 `cargo deny` (advisories, bans, licences and sources, configured in `deny.toml`), a
-secret scan and CodeQL.
+TruffleHog secret scan from a pinned, checksum-verified release, and CodeQL. CodeQL on a
+private repository needs GitHub Advanced Security, so it may take effect only once the
+repository is public.
 
 ## Licence
 
