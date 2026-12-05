@@ -34,8 +34,40 @@ pub fn xattr_names<Fd: AsFd>(fd: Fd) -> io::Result<Vec<String>> {
 }
 
 #[cfg(target_os = "macos")]
+mod mac_acl {
+    use std::ffi::{c_int, c_void};
+    use std::os::fd::{AsFd, AsRawFd};
+
+    type Acl = *mut c_void;
+    type AclEntry = *mut c_void;
+
+    const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: c_int, kind: c_int) -> Acl;
+        fn acl_get_entry(acl: Acl, entry_id: c_int, entry: *mut AclEntry) -> c_int;
+        fn acl_free(object: *mut c_void) -> c_int;
+    }
+
+    pub fn has_extended_acl<Fd: AsFd>(fd: Fd) -> bool {
+        let raw = fd.as_fd().as_raw_fd();
+        unsafe {
+            let acl = acl_get_fd_np(raw, ACL_TYPE_EXTENDED);
+            if acl.is_null() {
+                return false;
+            }
+            let mut entry: AclEntry = std::ptr::null_mut();
+            let found = acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) == 0;
+            acl_free(acl);
+            found
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn has_acl<Fd: AsFd>(fd: Fd) -> bool {
-    rustix::fs::fgetxattr_query(&fd, "com.apple.system.Security").is_ok_and(|n| n > 0)
+    mac_acl::has_extended_acl(fd)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -132,6 +164,11 @@ pub fn is_inside_state(e: &io::Error) -> bool {
 }
 
 pub type DirId = (u64, u64);
+
+#[allow(clippy::unnecessary_cast)]
+fn stat_id(st: &rustix::fs::Stat) -> DirId {
+    (st.st_dev as u64, st.st_ino as u64)
+}
 
 impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -291,7 +328,7 @@ impl Dir {
 
     pub fn id(&self) -> io::Result<(u64, u64)> {
         let st = fstat(&self.fd)?;
-        Ok((st.st_dev as u64, st.st_ino as u64))
+        Ok(stat_id(&st))
     }
 
     pub fn kind(&self, name: &str) -> io::Result<Option<EntryKind>> {
@@ -387,7 +424,7 @@ impl Dir {
             out.push(Entry {
                 name: name.to_string(),
                 kind: kind_of(FileType::from_raw_mode(st.st_mode)),
-                id: (st.st_dev as u64, st.st_ino as u64),
+                id: stat_id(&st),
             });
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -431,6 +468,15 @@ impl Dir {
             return Err(ReadError::TooLarge(max));
         }
         Ok(data)
+    }
+
+    pub fn entry_id(&self, name: &str) -> io::Result<Option<DirId>> {
+        check_name(name)?;
+        match statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => Ok(Some(stat_id(&st))),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn perms(&self, name: &str) -> io::Result<Option<Perms>> {
