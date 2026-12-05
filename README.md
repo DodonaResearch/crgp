@@ -65,8 +65,11 @@ crgp route "roll back a failed release"
 
 `crgp init` writes a minimal conforming context: `crgp.toml`, an index with a routing
 table, an orchestration file, an example topic file, a project README, an example
-archive record and an `AGENTS.md` template. It refuses to overwrite existing files
-unless you pass `--force`.
+archive record and an `AGENTS.md` template. It creates the root and every file through a
+pinned folder handle without following links, refuses to overwrite existing files unless
+you pass `--force`, and even then refuses a destination that is a symbolic link or has
+more than one hard link; with `--force` each file is replaced by a staged write and a
+rename.
 
 ## Commands
 
@@ -152,7 +155,10 @@ is the index plus every file it names.
 `crgp review recover` restores the files an interrupted apply touched from its backups,
 or finishes recording an apply that had committed but not yet been archived. The journal
 records each file's hash before and after the apply, so recovery leaves untouched files
-alone, and reports any file whose content is neither, without overwriting it. A proposal
+alone, and reports any file whose content is neither, without overwriting it. Each backup
+is checked against the recorded hash before it is restored; a damaged backup is reported
+and the live file is left as it is. A rejection is journalled too, so an archive step
+that fails is finished by the next review command. A proposal
 whose journal would be too large for recovery to read is refused before anything is
 written.
 
@@ -210,7 +216,10 @@ banned_chars = []
 
 * Paths are relative to the context root. `state` may also be absolute or start with
   `~`; it holds proposals, backups, the apply journal and the archive of decided
-  proposals.
+  proposals. An absolute `state` must lie genuinely outside the context: if it, or any
+  link along it, reaches into the root, `crgp` refuses it and asks for a path relative to
+  the root instead. An external state folder is opened once with the context and used
+  through that handle.
 * **Trust boundary.** You must trust the folders above the configured context root, and
   above an external absolute state folder: `crgp` resolves links there once, with normal
   filesystem semantics, so system links such as `/tmp` and `/var` on macOS work. From the
