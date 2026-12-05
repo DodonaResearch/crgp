@@ -152,6 +152,14 @@ is the index plus every file it names.
    marked `superseded` by `crgp review sweep`, which also runs whenever `review` or
    `propose` runs. A proposal that cannot be read is reported and left as it is.
 
+A replaced or restored file keeps its original permission bits, and its owner and group
+where the process may set them; the journal records them so rollback and recovery recreate
+them. A file that an apply creates takes the parent folder's default, subject to the
+umask. Backups are written readable by their owner only. The names of staging files are
+recorded in the journal before any of them is created, so an interruption while staging
+is cleaned up by the next review command. `max_files` applies to the result of an apply
+as well as to the live context.
+
 `crgp review recover` restores the files an interrupted apply touched from its backups,
 or finishes recording an apply that had committed but not yet been archived. The journal
 records each file's hash before and after the apply, so recovery leaves untouched files
