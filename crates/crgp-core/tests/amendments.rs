@@ -842,6 +842,7 @@ fn change(path: &str, before: Option<&str>, after: Option<&str>) -> amend::Journ
         after_sha256: after.map(amend::sha256),
         staged: None,
         base_perms: None,
+        restore_staged: None,
     }
 }
 
@@ -1475,6 +1476,7 @@ fn a_prepared_journal_whose_cleanup_fails_stays_retryable() {
             after_sha256: Some(amend::sha256("new\n")),
             staged: Some(".crgp-stage-abc".into()),
             base_perms: None,
+            restore_staged: None,
         }],
     };
     std::fs::create_dir_all(journal_dir(&ctx)).unwrap();
@@ -1968,4 +1970,201 @@ fn an_interruption_while_staging_is_recoverable() {
     );
     assert!(check(&ctx, today()).unwrap().ok());
     amend::apply(&ctx, &id, &now()).unwrap();
+}
+
+fn staged_files(ctx: &Context) -> Vec<String> {
+    let mut out = Vec::new();
+    for dir in ["", "ops", "ops/projects"] {
+        if let Ok(entries) = std::fs::read_dir(ctx.root.join(dir)) {
+            out.extend(
+                entries
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with(".crgp-stage")),
+            );
+        }
+    }
+    out
+}
+
+#[test]
+fn apply_refuses_files_with_extended_attributes_or_special_bits() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, ctx) = scaffolded();
+    let file = ctx.root.join("ORCHESTRATE.md");
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Rule.", |t| format!("{t}\nRule.\n"));
+    let handle = std::fs::File::open(&file).unwrap();
+    let tagged = rustix::fs::fsetxattr(
+        &handle,
+        "user.crgp-test",
+        b"1",
+        rustix::fs::XattrFlags::empty(),
+    )
+    .is_ok();
+    if tagged {
+        let err = amend::apply(&ctx, &made.proposal.id, &now()).unwrap_err();
+        assert!(err.to_string().contains("extended attributes"), "{err}");
+        rustix::fs::fremovexattr(&handle, "user.crgp-test").unwrap();
+    }
+    for mode in [0o4644, 0o2644] {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        if mode_of(&file) & 0o7000 == 0 {
+            continue;
+        }
+        let err = amend::apply(&ctx, &made.proposal.id, &now()).unwrap_err();
+        assert!(
+            err.to_string().contains("setuid, setgid or sticky"),
+            "{err}"
+        );
+    }
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(journal_files(&ctx).is_empty());
+    assert!(staged_files(&ctx).is_empty());
+    amend::apply(&ctx, &made.proposal.id, &now()).unwrap();
+}
+
+#[test]
+fn a_failed_ownership_change_refuses_the_apply_and_cleans_up() {
+    let (_dir, ctx) = scaffolded();
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Rule.", |t| format!("{t}\nRule.\n"));
+    let before = std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap();
+    let err = amend::apply_with_hook(&ctx, &made.proposal.id, &now(), &mut |point| {
+        if matches!(point, Point::BeforeOwnership { .. }) {
+            return Err(std::io::Error::other("simulated fchown failure"));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("simulated fchown failure"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        before
+    );
+    assert!(staged_files(&ctx).is_empty());
+    assert!(journal_files(&ctx).is_empty());
+    assert_eq!(
+        Store::new(&ctx).load(&made.proposal.id).unwrap().status,
+        Status::Proposed
+    );
+}
+
+#[test]
+fn a_folder_with_a_default_acl_is_refused() {
+    let (_dir, ctx) = scaffolded();
+    let made = propose_edit(
+        &ctx,
+        "ops/deployment.md",
+        "Line.",
+        add_after("## Releasing", "Line."),
+    );
+    let mut acl = Vec::new();
+    acl.extend_from_slice(&2u32.to_le_bytes());
+    for (tag, perm) in [(0x01u16, 6u16), (0x04, 4), (0x20, 4)] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&perm.to_le_bytes());
+        acl.extend_from_slice(&u32::MAX.to_le_bytes());
+    }
+    let ops = std::fs::File::open(ctx.root.join("ops")).unwrap();
+    if rustix::fs::fsetxattr(
+        &ops,
+        "system.posix_acl_default",
+        &acl,
+        rustix::fs::XattrFlags::empty(),
+    )
+    .is_err()
+    {
+        return;
+    }
+    let err = amend::apply(&ctx, &made.proposal.id, &now()).unwrap_err();
+    assert!(err.to_string().contains("access control list"), "{err}");
+    assert!(journal_files(&ctx).is_empty());
+    assert!(staged_files(&ctx).is_empty());
+    rustix::fs::fremovexattr(&ops, "system.posix_acl_default").unwrap();
+    amend::apply(&ctx, &made.proposal.id, &now()).unwrap();
+}
+
+#[test]
+fn a_nested_orchestration_file_counts_once_in_both_counts() {
+    let (dir, ctx) = scaffolded();
+    let moved = std::fs::read_to_string(dir.path().join("ORCHESTRATE.md"))
+        .unwrap()
+        .replace("](OPERATIONS.md)", "](../OPERATIONS.md)");
+    std::fs::write(dir.path().join("ops/conduct.md"), moved).unwrap();
+    std::fs::remove_file(dir.path().join("ORCHESTRATE.md")).unwrap();
+    let index = std::fs::read_to_string(dir.path().join("OPERATIONS.md"))
+        .unwrap()
+        .replace("](ORCHESTRATE.md)", "](ops/conduct.md)");
+    std::fs::write(dir.path().join("OPERATIONS.md"), index).unwrap();
+    let nested = with_limits(&ctx, |c| c.orchestration = "ops/conduct.md".into());
+    let report = check(&nested, today()).unwrap();
+    assert!(report.ok(), "{:?}", report.errors);
+    assert_eq!(report.measures.files, 5);
+    let conduct = std::fs::read_to_string(dir.path().join("ops/conduct.md")).unwrap();
+    std::fs::remove_file(dir.path().join("ops/conduct.md")).unwrap();
+    let capped = with_limits(&nested, |c| c.limits.max_files = 3);
+    let made = amend::propose_replacements(
+        &capped,
+        &[("ops/conduct.md".into(), conduct.clone())],
+        Some("Restore the conduct file."),
+        &now(),
+    )
+    .unwrap();
+    assert!(!made.check.ok());
+    let err = amend::apply(&capped, &made.proposal.id, &now()).unwrap_err();
+    assert!(err.to_string().contains("over the limit of 3"), "{err}");
+    assert!(!dir.path().join("ops/conduct.md").exists());
+    std::fs::write(dir.path().join("ops/conduct.md"), &conduct).unwrap();
+    let live = check(&capped, today()).unwrap();
+    assert!(
+        live.errors.iter().any(|e| e.contains("more than 3 files")),
+        "{:?}",
+        live.errors
+    );
+    std::fs::remove_file(dir.path().join("ops/conduct.md")).unwrap();
+    let roomy = with_limits(&nested, |c| c.limits.max_files = 4);
+    amend::apply(&roomy, &made.proposal.id, &now()).unwrap();
+    assert!(check(&roomy, today()).unwrap().ok());
+}
+
+#[test]
+fn an_interruption_while_recovery_writes_is_recoverable() {
+    let (_dir, ctx) = scaffolded();
+    let (made, a, b) = two_file_proposal(&ctx);
+    let id = made.proposal.id.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = amend::apply_with_hook(&ctx, &id, &now(), &mut |point| {
+            if matches!(point, Point::BeforeSync { index: 1, .. }) {
+                panic!("simulated crash");
+            }
+            Ok(())
+        });
+    }));
+    assert!(crashed.is_err());
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = amend::recover_with_hook(&ctx, &now(), &mut |point| {
+            if matches!(point, Point::RestoreStaged { .. }) {
+                panic!("simulated crash during restore");
+            }
+            Ok(())
+        });
+    }));
+    assert!(crashed.is_err());
+    assert_eq!(staged_files(&ctx).len(), 1);
+    let journal = std::fs::read_to_string(journal_dir(&ctx).join(format!("{id}.json"))).unwrap();
+    assert!(journal.contains("restore_staged"), "{journal}");
+    let done = amend::recover(&ctx, &now()).unwrap();
+    assert_eq!(done.restored, vec![id.clone()]);
+    assert!(staged_files(&ctx).is_empty(), "{:?}", staged_files(&ctx));
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        a
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ops/deployment.md")).unwrap(),
+        b
+    );
+    assert!(check(&ctx, today()).unwrap().ok());
 }

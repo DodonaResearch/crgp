@@ -82,7 +82,7 @@ async fn serve_exposes_read_and_propose_but_never_apply() {
         .await
         .unwrap();
     let hits: Value = serde_json::from_str(&text_of(&found)).unwrap();
-    assert_eq!(hits[0]["path"], "ops/deployment.md");
+    assert_eq!(hits["hits"][0]["path"], "ops/deployment.md");
 
     let escape = client
         .call_tool(
@@ -124,7 +124,7 @@ async fn serve_exposes_read_and_propose_but_never_apply() {
         let body: Value = serde_json::from_str(&text_of(&out)).unwrap();
         let paths: Vec<String> = match tool {
             "route" => body["matches"].as_array().unwrap().clone(),
-            _ => body.as_array().unwrap().clone(),
+            _ => body["hits"].as_array().unwrap().clone(),
         }
         .iter()
         .map(|m| m["path"].as_str().unwrap().to_string())

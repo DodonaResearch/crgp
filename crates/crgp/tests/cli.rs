@@ -74,8 +74,9 @@ fn search_route_and_audit_report() {
     assert_eq!(stdout(&out), "ops/deployment.md\n");
     let out = crgp(dir.path(), &["search", "--json", "adding a project"]);
     let hits: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(hits[0]["path"], "ops/projects/README.md");
-    assert_eq!(hits[0]["heading"], "Adding a project file");
+    assert_eq!(hits["hits"][0]["path"], "ops/projects/README.md");
+    assert_eq!(hits["hits"][0]["heading"], "Adding a project file");
+    assert_eq!(hits["truncated"], false);
 
     let out = crgp(
         dir.path(),
