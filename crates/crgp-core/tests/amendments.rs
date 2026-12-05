@@ -1756,3 +1756,65 @@ fn recovery_never_reads_an_oversized_live_file_whole() {
     );
     assert_eq!(journal_files(&ctx).len(), 1);
 }
+
+#[test]
+fn apply_enforces_the_limits_in_force_when_it_runs() {
+    let (dir, ctx) = scaffolded();
+    let big = format!(
+        "{}\n{}\n",
+        read_context_file(&ctx, "ORCHESTRATE.md").unwrap(),
+        "Long line. ".repeat(600)
+    );
+    let made = amend::propose_replacements(
+        &ctx,
+        &[("ORCHESTRATE.md".into(), big)],
+        Some("Long."),
+        &now(),
+    )
+    .unwrap();
+    let before = std::fs::read_to_string(dir.path().join("ORCHESTRATE.md")).unwrap();
+    std::fs::write(
+        dir.path().join("crgp.toml"),
+        "[limits]\nmax_file_bytes = 4096\n",
+    )
+    .unwrap();
+    let lowered = Context::open(dir.path()).unwrap();
+    assert_eq!(lowered.config.limits.max_file_bytes, 4096);
+    let err = amend::apply(&lowered, &made.proposal.id, &now()).unwrap_err();
+    assert!(err.to_string().contains("current limits"), "{err}");
+    assert!(err.to_string().contains("byte file limit"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("ORCHESTRATE.md")).unwrap(),
+        before
+    );
+    assert!(journal_files(&lowered).is_empty());
+    assert!(!lowered.state_dir().join("backups").exists());
+    assert_eq!(
+        Store::new(&lowered).load(&made.proposal.id).unwrap().status,
+        Status::Proposed
+    );
+}
+
+#[test]
+fn opening_a_context_refuses_state_that_enters_and_leaves_it() {
+    let (dir, _ctx) = scaffolded();
+    let outside = tempfile::tempdir().unwrap();
+    let aliases = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("cache/inner")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("cache/inner"), aliases.path().join("alias"))
+        .unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("cache/inner/back")).unwrap();
+    let state = aliases.path().join("alias/back/state");
+    std::fs::write(
+        dir.path().join("crgp.toml"),
+        format!("state = \"{}\"\n", state.display()),
+    )
+    .unwrap();
+    let err = Context::open(dir.path()).unwrap_err();
+    assert!(
+        err.to_string().contains("relative to the context root"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    assert!(!dir.path().join(".crgp").exists());
+}
