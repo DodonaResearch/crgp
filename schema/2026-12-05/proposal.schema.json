@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://xowx.org/crgp/schema/2026-12-05/proposal.schema.json",
+  "title": "CRGP proposal record",
+  "description": "The record that accompanies every proposed change to a CRGP context.",
+  "type": "object",
+  "required": ["id", "date", "host", "status", "summary", "files", "patch", "covers_until", "added_lines", "removed_lines"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "description": "Unique within the context. RECOMMENDED form: YYYYMMDD-HHMM.",
+      "pattern": "^[0-9]{8}-[0-9]{4}$"
+    },
+    "date": { "type": "string", "format": "date-time", "description": "When the proposal was made." },
+    "host": { "type": "string", "description": "The node that made the proposal." },
+    "status": {
+      "type": "string",
+      "enum": ["proposed", "applied", "rejected", "superseded"],
+      "description": "Only a steward may set applied or rejected."
+    },
+    "decided": { "type": "string", "format": "date-time", "description": "When the status last changed from proposed." },
+    "summary": { "type": "string", "description": "Plain-language summary of the change, naming every removal." },
+    "files": {
+      "type": "array",
+      "items": { "type": "string" },
+      "minItems": 1,
+      "description": "Context files the patch touches, relative to the context root."
+    },
+    "patch": { "type": "string", "description": "File name of the unified diff, beside this record." },
+    "covers_until": {
+      "type": "number",
+      "description": "Unix timestamp of the newest captured note the proposal considered. Applied and rejected mark notes up to this time as handled; superseded does not."
+    },
+    "added_lines": { "type": "integer", "minimum": 0 },
+    "removed_lines": { "type": "integer", "minimum": 0 },
+    "notes": { "type": "integer", "minimum": 0, "description": "Number of captured notes considered." },
+    "drift": { "type": "integer", "minimum": 0, "description": "Number of observed differences between the estate and the context." },
+    "flags": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Warnings for the steward, such as a patch that touches the index heavily."
+    }
+  },
+  "additionalProperties": false
+}
