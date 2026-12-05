@@ -216,9 +216,10 @@ banned_chars = []
 
 * Paths are relative to the context root. `state` may also be absolute or start with
   `~`; it holds proposals, backups, the apply journal and the archive of decided
-  proposals. An absolute `state` must lie genuinely outside the context: if it, or any
-  link along it, reaches into the root, `crgp` refuses it and asks for a path relative to
-  the root instead. An external state folder is opened once with the context and used
+  proposals. An absolute `state` must lie genuinely outside the context. `crgp` resolves
+  it one component at a time from `/`, expanding at most 40 symbolic links, and refuses it
+  the moment the walk visits the root or any folder inside it, even if a later link leads
+  back out; it then asks for a path relative to the root instead. An external state folder is opened once with the context and used
   through that handle.
 * **Trust boundary.** You must trust the folders above the configured context root, and
   above an external absolute state folder: `crgp` resolves links there once, with normal
@@ -313,8 +314,8 @@ cargo test
 CI runs the same three steps on Linux and macOS for every push and pull request, plus
 `cargo deny` (advisories, bans, licences and sources, configured in `deny.toml`), a
 TruffleHog secret scan from a pinned, checksum-verified release, and CodeQL. CodeQL on a
-private repository needs GitHub Advanced Security, so it may take effect only once the
-repository is public.
+private repository needs GitHub Advanced Security, so the CodeQL job runs only while the
+repository is public and is skipped otherwise.
 
 ## Licence
 
