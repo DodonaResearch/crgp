@@ -1,0 +1,58 @@
+{
+  "title": "CRGP specification",
+  "version": "2026-12-05",
+  "home": "2026-12-05/index.md",
+  "sections": [
+    {
+      "title": "Specification",
+      "pages": [
+        { "title": "Overview", "path": "2026-12-05/index.md" },
+        { "title": "Key changes", "path": "2026-12-05/changelog.md" },
+        { "title": "Architecture", "path": "2026-12-05/architecture.md" }
+      ]
+    },
+    {
+      "title": "Base protocol",
+      "pages": [
+        { "title": "Overview", "path": "2026-12-05/base/overview.md" },
+        { "title": "Versioning", "path": "2026-12-05/base/versioning.md" },
+        { "title": "The context", "path": "2026-12-05/base/context.md" },
+        { "title": "Files", "path": "2026-12-05/base/files.md" },
+        { "title": "Routing", "path": "2026-12-05/base/routing.md" },
+        { "title": "Validation", "path": "2026-12-05/base/validation.md" },
+        { "title": "Amendments", "path": "2026-12-05/base/amendments.md" },
+        { "title": "Applying amendments", "path": "2026-12-05/base/applying.md" },
+        { "title": "Audit", "path": "2026-12-05/base/audit.md" },
+        { "title": "Hosts and enforcement", "path": "2026-12-05/base/hosts.md" },
+        { "title": "Conformance", "path": "2026-12-05/base/conformance.md" }
+      ]
+    },
+    {
+      "title": "Bindings",
+      "pages": [
+        { "title": "MCP", "path": "2026-12-05/bindings/mcp.md" }
+      ]
+    },
+    {
+      "title": "Security",
+      "pages": [
+        { "title": "Security Considerations", "path": "2026-12-05/security.md" }
+      ]
+    },
+    {
+      "title": "Extensions",
+      "pages": [
+        { "title": "Overview", "path": "2026-12-05/extensions/overview.md" },
+        { "title": "Distribution", "path": "2026-12-05/extensions/distribution.md" },
+        { "title": "Integrations", "path": "2026-12-05/extensions/integrations.md" },
+        { "title": "Shared Skills", "path": "2026-12-05/extensions/shared-skills.md" }
+      ]
+    },
+    {
+      "title": "Schema",
+      "pages": [
+        { "title": "Schema reference", "path": "2026-12-05/schema.md" }
+      ]
+    }
+  ]
+}
