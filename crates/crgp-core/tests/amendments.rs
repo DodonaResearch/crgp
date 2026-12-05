@@ -841,6 +841,7 @@ fn change(path: &str, before: Option<&str>, after: Option<&str>) -> amend::Journ
         base_sha256: before.map(amend::sha256),
         after_sha256: after.map(amend::sha256),
         staged: None,
+        base_perms: None,
     }
 }
 
@@ -1473,6 +1474,7 @@ fn a_prepared_journal_whose_cleanup_fails_stays_retryable() {
             base_sha256: None,
             after_sha256: Some(amend::sha256("new\n")),
             staged: Some(".crgp-stage-abc".into()),
+            base_perms: None,
         }],
     };
     std::fs::create_dir_all(journal_dir(&ctx)).unwrap();
@@ -1817,4 +1819,153 @@ fn opening_a_context_refuses_state_that_enters_and_leaves_it() {
     );
     assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     assert!(!dir.path().join(".crgp").exists());
+}
+
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+#[test]
+fn apply_rollback_and_recovery_keep_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
+    let (_dir, ctx) = scaffolded();
+    let file = ctx.root.join("ORCHESTRATE.md");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "One.", |t| format!("{t}\nOne.\n"));
+    let applied = amend::apply(&ctx, &made.proposal.id, &now()).unwrap();
+    assert_eq!(mode_of(&file), 0o600);
+    assert_eq!(
+        mode_of(&applied.backup.unwrap().join("ORCHESTRATE.md")),
+        0o600
+    );
+
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Two.", |t| format!("{t}\nTwo.\n"));
+    let err = amend::apply_with_hook(&ctx, &made.proposal.id, &now(), &mut |point| {
+        if matches!(point, Point::BeforeSync { .. }) {
+            return Err(std::io::Error::other("simulated fsync failure"));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("rolled back"), "{err}");
+    assert_eq!(mode_of(&file), 0o600);
+
+    let id = made.proposal.id.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = amend::apply_with_hook(&ctx, &id, &now(), &mut |point| {
+            if matches!(point, Point::BeforeSync { .. }) {
+                panic!("simulated crash");
+            }
+            Ok(())
+        });
+    }));
+    assert!(crashed.is_err());
+    assert!(std::fs::read_to_string(&file).unwrap().contains("Two."));
+    assert_eq!(mode_of(&file), 0o600);
+    let done = amend::recover(&ctx, &now()).unwrap();
+    assert_eq!(done.restored, vec![id]);
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("Two."));
+    assert_eq!(mode_of(&file), 0o600);
+}
+
+#[test]
+fn the_file_limit_applies_to_the_applied_result() {
+    let (_dir, ctx) = scaffolded();
+    let capped = with_limits(&ctx, |c| c.limits.max_files = 3);
+    assert!(check(&capped, today()).unwrap().ok());
+
+    let topic = std::fs::read_to_string(ctx.root.join("ops/deployment.md"))
+        .unwrap()
+        .replace("Deployment", "DNS");
+    let index = std::fs::read_to_string(ctx.root.join("OPERATIONS.md"))
+        .unwrap()
+        .replace(
+            "| One project in depth |",
+            "| Domains and DNS | ops/dns.md |\n| One project in depth |",
+        );
+    let added = amend::propose_replacements(
+        &capped,
+        &[
+            ("OPERATIONS.md".into(), index),
+            ("ops/dns.md".into(), topic),
+        ],
+        Some("Add."),
+        &now(),
+    )
+    .unwrap();
+    assert!(!added.check.ok());
+    let index = std::fs::read_to_string(ctx.root.join("OPERATIONS.md")).unwrap();
+    let err = amend::apply(&capped, &added.proposal.id, &now()).unwrap_err();
+    assert!(err.to_string().contains("over the limit of 3"), "{err}");
+    assert!(!ctx.root.join("ops/dns.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("OPERATIONS.md")).unwrap(),
+        index
+    );
+    assert!(journal_files(&capped).is_empty());
+    amend::reject(&capped, &added.proposal.id, &now()).unwrap();
+
+    let work = working_copy(&capped);
+    std::fs::rename(
+        work.path().join("ops/deployment.md"),
+        work.path().join("ops/release.md"),
+    )
+    .unwrap();
+    edit(work.path(), "OPERATIONS.md", |t| {
+        t.replace(
+            "ops/deployment.md](ops/deployment.md)",
+            "ops/release.md](ops/release.md)",
+        )
+    });
+    let swapped = amend::propose_from_dir(&capped, work.path(), Some("Rename."), &now()).unwrap();
+    assert!(swapped.check.ok(), "{:?}", swapped.check.errors);
+    amend::apply(&capped, &swapped.proposal.id, &now()).unwrap();
+    assert!(ctx.root.join("ops/release.md").is_file());
+    assert!(check(&capped, today()).unwrap().ok());
+}
+
+#[test]
+fn an_interruption_while_staging_is_recoverable() {
+    let (_dir, ctx) = scaffolded();
+    let (made, a, b) = two_file_proposal(&ctx);
+    let id = made.proposal.id.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = amend::apply_with_hook(&ctx, &id, &now(), &mut |point| {
+            if point == (Point::AfterStage { index: 0 }) {
+                panic!("simulated crash");
+            }
+            Ok(())
+        });
+    }));
+    assert!(crashed.is_err());
+    let journal = std::fs::read_to_string(journal_dir(&ctx).join(format!("{id}.json"))).unwrap();
+    assert!(journal.contains("\"prepared\""), "{journal}");
+    let staged = |dir: &str| -> Vec<String> {
+        std::fs::read_dir(ctx.root.join(dir))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".crgp-stage"))
+            .collect()
+    };
+    assert_eq!(staged("").len() + staged("ops").len(), 1);
+    let other = propose_edit(&ctx, "ops/projects/README.md", "Other.", |t| {
+        format!("{t}\nOther.\n")
+    });
+    amend::reject(&ctx, &other.proposal.id, &now()).unwrap();
+    assert!(staged("").is_empty() && staged("ops").is_empty());
+    assert!(journal_files(&ctx).is_empty());
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        a
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ops/deployment.md")).unwrap(),
+        b
+    );
+    assert!(check(&ctx, today()).unwrap().ok());
+    amend::apply(&ctx, &id, &now()).unwrap();
 }
