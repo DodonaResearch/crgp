@@ -947,6 +947,7 @@ pub enum Point<'a> {
     BeforeSync { index: usize, path: &'a str },
     BeforeArchive,
     RecoverSync { path: &'a str },
+    AfterStage { index: usize },
     BeforeRecordSync { id: &'a str },
     BeforeIdentityPublish,
 }
@@ -982,9 +983,37 @@ pub struct JournalChange {
     pub base_sha256: Option<String>,
     pub after_sha256: Option<String>,
     pub staged: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_perms: Option<JournalPerms>,
 }
 
-fn journal_change(c: &FileChange, staged: Option<String>) -> JournalChange {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalPerms {
+    pub mode: String,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl JournalPerms {
+    fn from_perms(p: fsx::Perms) -> JournalPerms {
+        JournalPerms {
+            mode: p.mode_octal(),
+            uid: p.uid,
+            gid: p.gid,
+        }
+    }
+
+    fn perms(&self) -> Option<fsx::Perms> {
+        fsx::Perms::from_parts(&self.mode, self.uid, self.gid)
+    }
+}
+
+fn journal_change(
+    c: &FileChange,
+    staged: Option<String>,
+    perms: Option<fsx::Perms>,
+) -> JournalChange {
     JournalChange {
         path: c.path.clone(),
         existed_before: c.before.is_some(),
@@ -992,6 +1021,7 @@ fn journal_change(c: &FileChange, staged: Option<String>) -> JournalChange {
         base_sha256: c.before.as_deref().map(sha256),
         after_sha256: c.after.as_deref().map(sha256),
         staged,
+        base_perms: perms.map(JournalPerms::from_perms),
     }
 }
 
@@ -1005,7 +1035,16 @@ fn check_journal_size(changes: &[FileChange]) -> Result<()> {
         backup: Some(format!("00000000-0000-00000000-000000-{}", "0".repeat(6))),
         changes: changes
             .iter()
-            .map(|c| journal_change(c, Some(format!(".crgp-stage-{}", "0".repeat(24)))))
+            .map(|c| {
+                let mut jc =
+                    journal_change(c, Some(format!(".crgp-stage-{}", "0".repeat(24))), None);
+                jc.base_perms = Some(JournalPerms {
+                    mode: "7777".into(),
+                    uid: u32::MAX,
+                    gid: u32::MAX,
+                });
+                jc
+            })
             .collect(),
     };
     let size = serde_json::to_string_pretty(&largest)?.len() as u64;
@@ -1162,6 +1201,7 @@ struct Staged {
     parents: Vec<String>,
     name: String,
     staged: Option<String>,
+    perms: Option<fsx::Perms>,
 }
 
 fn verify_live(
@@ -1268,7 +1308,16 @@ pub fn apply_with_hook(
             let dir = backups.create_dir(&backup_name, fsx::private_dir_mode())?;
             for c in changes.iter().filter(|c| c.before.is_some()) {
                 let (parent, name) = fsx::parent_of(&dir, &c.path, true)?;
-                parent.write_new(&name, c.before.as_deref().unwrap_or("").as_bytes())?;
+                let (live_parent, live_name) = parts_of(&c.path);
+                let owner = fsx::open_guarded(&root, &live_parent, false, state_id)
+                    .ok()
+                    .and_then(|d| d.perms(live_name).ok().flatten());
+                let private = owner.map(|p| fsx::Perms { mode: 0o600, ..p });
+                parent.write_new_with(
+                    &name,
+                    c.before.as_deref().unwrap_or("").as_bytes(),
+                    private,
+                )?;
                 parent.sync()?;
             }
             dir.sync()?;
@@ -1304,35 +1353,52 @@ pub fn apply_with_hook(
                     )));
                 }
             }
-            let tmp = match &c.after {
-                Some(text) => Some(dir.stage(text.as_bytes())?),
-                None => None,
+            let perms = if c.before.is_some() {
+                dir.perms(name)?
+            } else {
+                None
             };
             Ok(Staged {
                 dir_id: dir.id()?,
                 dir,
                 parents: parents.iter().map(|p| p.to_string()).collect(),
                 name: name.to_string(),
-                staged: tmp,
+                staged: c.after.as_ref().map(|_| fsx::stage_name()),
+                perms,
             })
         })();
         match step {
             Ok(s) => {
-                journal.changes.push(journal_change(c, s.staged.clone()));
+                journal
+                    .changes
+                    .push(journal_change(c, s.staged.clone(), s.perms));
                 staged.push(s);
             }
             Err(e) => {
-                discard(&staged);
                 return Err(Error::Refused(format!(
-                    "could not stage {}: {e}; nothing was changed",
+                    "could not prepare {}: {e}; nothing was changed",
                     c.path
                 )));
             }
         }
     }
-    if let Err(e) = write_journal(&state, &journal) {
-        discard(&staged);
-        return Err(e);
+    write_journal(&state, &journal)?;
+    for (i, (c, s)) in changes.iter().zip(&staged).enumerate() {
+        let created = match (&c.after, &s.staged) {
+            (Some(text), Some(tmp)) => s
+                .dir
+                .write_new_with(tmp, text.as_bytes(), s.perms)
+                .and_then(|()| hook(Point::AfterStage { index: i })),
+            _ => Ok(()),
+        };
+        if let Err(e) = created {
+            discard(&staged);
+            remove_journal(&state, id)?;
+            return Err(Error::Refused(format!(
+                "could not stage {}: {e}; nothing was changed",
+                c.path
+            )));
+        }
     }
     journal.phase = Phase::Committing;
     if let Err(e) = write_journal(&state, &journal) {
@@ -1385,7 +1451,7 @@ pub fn apply_with_hook(
                 continue;
             }
             let undone = match &c.before {
-                Some(text) => s.dir.write_atomic(&s.name, text.as_bytes()),
+                Some(text) => s.dir.write_atomic_with(&s.name, text.as_bytes(), s.perms),
                 None => match s.dir.remove_file(&s.name) {
                     Ok(()) => s.dir.sync(),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => s.dir.sync(),
@@ -1606,7 +1672,12 @@ fn restore(
                         unexpected.push(damaged(c));
                         continue;
                     };
-                    dir.write_atomic(name, &bytes).map_err(fail)?;
+                    dir.write_atomic_with(
+                        name,
+                        &bytes,
+                        c.base_perms.as_ref().and_then(JournalPerms::perms),
+                    )
+                    .map_err(fail)?;
                 } else {
                     dir.remove_file(name).map_err(fail)?;
                 }
@@ -1616,7 +1687,12 @@ fn restore(
                     unexpected.push(damaged(c));
                     continue;
                 };
-                dir.write_atomic(name, &bytes).map_err(fail)?;
+                dir.write_atomic_with(
+                    name,
+                    &bytes,
+                    c.base_perms.as_ref().and_then(JournalPerms::perms),
+                )
+                .map_err(fail)?;
             }
             (None, None, _) => {}
             _ => {
