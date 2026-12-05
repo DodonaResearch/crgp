@@ -804,6 +804,46 @@ fn an_archive_failure_after_commit_is_finished_by_the_next_command() {
     assert_eq!(Store::new(&ctx).load(&id).unwrap().status, Status::Applied);
 }
 
+fn identity_of(ctx: &Context) -> amend::Identity {
+    serde_json::from_str(&std::fs::read_to_string(ctx.state_dir().join("context.json")).unwrap())
+        .unwrap()
+}
+
+fn write_manual_journal(
+    ctx: &Context,
+    id: &str,
+    changes: Vec<amend::JournalChange>,
+    backup: Option<&str>,
+) {
+    let identity = identity_of(ctx);
+    std::fs::create_dir_all(journal_dir(ctx)).unwrap();
+    let journal = amend::Journal {
+        proposal: id.to_string(),
+        context: identity.id,
+        root_dev: identity.root_dev,
+        root_ino: identity.root_ino,
+        phase: amend::Phase::Committing,
+        backup: backup.map(str::to_string),
+        changes,
+    };
+    std::fs::write(
+        journal_dir(ctx).join(format!("{id}.json")),
+        serde_json::to_string(&journal).unwrap(),
+    )
+    .unwrap();
+}
+
+fn change(path: &str, before: Option<&str>, after: Option<&str>) -> amend::JournalChange {
+    amend::JournalChange {
+        path: path.into(),
+        existed_before: before.is_some(),
+        exists_after: after.is_some(),
+        base_sha256: before.map(amend::sha256),
+        after_sha256: after.map(amend::sha256),
+        staged: None,
+    }
+}
+
 #[test]
 fn a_partial_apply_blocks_decisions_until_recovered() {
     let (_dir, ctx) = scaffolded();
@@ -813,27 +853,17 @@ fn a_partial_apply_blocks_decisions_until_recovered() {
     });
     let id = made.proposal.id.clone();
     let original = std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap();
+    let applied = format!("{original}\nRule.\n");
     let backup = ctx.state_dir().join("backups").join("manual");
     std::fs::create_dir_all(&backup).unwrap();
     std::fs::write(backup.join("ORCHESTRATE.md"), &original).unwrap();
-    std::fs::write(ctx.root.join("ORCHESTRATE.md"), "# Half written\n").unwrap();
-    std::fs::create_dir_all(journal_dir(&ctx)).unwrap();
-    let journal = amend::Journal {
-        proposal: id.clone(),
-        phase: amend::Phase::Committing,
-        backup: Some("manual".into()),
-        changes: vec![amend::JournalChange {
-            path: "ORCHESTRATE.md".into(),
-            existed_before: true,
-            exists_after: true,
-            staged: None,
-        }],
-    };
-    std::fs::write(
-        journal_dir(&ctx).join(format!("{id}.json")),
-        serde_json::to_string(&journal).unwrap(),
-    )
-    .unwrap();
+    std::fs::write(ctx.root.join("ORCHESTRATE.md"), &applied).unwrap();
+    write_manual_journal(
+        &ctx,
+        &id,
+        vec![change("ORCHESTRATE.md", Some(&original), Some(&applied))],
+        Some("manual"),
+    );
     for result in [
         amend::reject(&ctx, &other.proposal.id, &now()).map(|_| ()),
         amend::sweep(&ctx, &now()).map(|_| ()),
@@ -850,6 +880,199 @@ fn a_partial_apply_blocks_decisions_until_recovered() {
     );
     assert!(journal_files(&ctx).is_empty());
     amend::reject(&ctx, &other.proposal.id, &now()).unwrap();
+}
+
+#[test]
+fn recovery_reports_unexpected_content_instead_of_overwriting_it() {
+    let (_dir, ctx) = scaffolded();
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Rule.", |t| format!("{t}\nRule.\n"));
+    let original = std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap();
+    std::fs::write(ctx.root.join("ORCHESTRATE.md"), "# Edited by hand\n").unwrap();
+    write_manual_journal(
+        &ctx,
+        &made.proposal.id,
+        vec![change(
+            "ORCHESTRATE.md",
+            Some(&original),
+            Some(&format!("{original}\nRule.\n")),
+        )],
+        None,
+    );
+    let done = amend::recover(&ctx, &now()).unwrap();
+    assert!(done.restored.is_empty());
+    assert_eq!(done.unresolved.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        "# Edited by hand\n"
+    );
+    assert_eq!(journal_files(&ctx).len(), 1);
+}
+
+#[test]
+fn a_crash_before_the_first_mutation_leaves_files_untouched() {
+    use std::os::unix::fs::MetadataExt;
+    let (_dir, ctx) = scaffolded();
+    let (made, a, b) = two_file_proposal(&ctx);
+    let before: Vec<_> = ["ORCHESTRATE.md", "ops/deployment.md"]
+        .iter()
+        .map(|r| {
+            let m = std::fs::metadata(ctx.root.join(r)).unwrap();
+            (m.ino(), m.mtime(), m.mtime_nsec())
+        })
+        .collect();
+    let id = made.proposal.id.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = amend::apply_with_hook(&ctx, &id, &now(), &mut |point| {
+            if matches!(point, Point::BeforeCommit { index: 0, .. }) {
+                panic!("simulated crash");
+            }
+            Ok(())
+        });
+    }));
+    assert!(crashed.is_err());
+    let journal = std::fs::read_to_string(journal_dir(&ctx).join(format!("{id}.json"))).unwrap();
+    assert!(journal.contains("\"committing\""), "{journal}");
+    let done = amend::recover(&ctx, &now()).unwrap();
+    assert_eq!(done.restored, vec![id.clone()]);
+    let after: Vec<_> = ["ORCHESTRATE.md", "ops/deployment.md"]
+        .iter()
+        .map(|r| {
+            let m = std::fs::metadata(ctx.root.join(r)).unwrap();
+            (m.ino(), m.mtime(), m.mtime_nsec())
+        })
+        .collect();
+    assert_eq!(before, after);
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        a
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ops/deployment.md")).unwrap(),
+        b
+    );
+    for dir in ["", "ops"] {
+        let staged: Vec<String> = std::fs::read_dir(ctx.root.join(dir))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".crgp-stage"))
+            .collect();
+        assert!(staged.is_empty(), "{staged:?}");
+    }
+    amend::apply(&ctx, &id, &now()).unwrap();
+}
+
+#[test]
+fn recovery_syncs_the_folder_even_when_the_target_is_already_absent() {
+    let (_dir, ctx) = scaffolded();
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Rule.", |t| format!("{t}\nRule.\n"));
+    write_manual_journal(
+        &ctx,
+        &made.proposal.id,
+        vec![change("ops/created.md", None, Some("new\n"))],
+        None,
+    );
+    let mut synced = Vec::new();
+    let err = amend::recover_with_hook(&ctx, &now(), &mut |point| {
+        if let Point::RecoverSync { path } = point {
+            synced.push(path.to_string());
+            return Err(std::io::Error::other("simulated fsync failure"));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("simulated fsync failure"), "{err}");
+    assert_eq!(synced, vec!["ops/created.md".to_string()]);
+    assert_eq!(journal_files(&ctx).len(), 1);
+    let done = amend::recover(&ctx, &now()).unwrap();
+    assert_eq!(done.restored, vec![made.proposal.id.clone()]);
+    assert!(journal_files(&ctx).is_empty());
+}
+
+#[test]
+fn recovery_keeps_the_journal_when_a_parent_cannot_be_opened() {
+    let is_root = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false);
+    if is_root {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, ctx) = scaffolded();
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Rule.", |t| format!("{t}\nRule.\n"));
+    std::fs::create_dir(ctx.root.join("ops/locked")).unwrap();
+    std::fs::write(ctx.root.join("ops/locked/created.md"), "new\n").unwrap();
+    write_manual_journal(
+        &ctx,
+        &made.proposal.id,
+        vec![change("ops/locked/created.md", None, Some("new\n"))],
+        None,
+    );
+    let locked = ctx.root.join("ops/locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let result = amend::recover(&ctx, &now());
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(result.is_err());
+    assert_eq!(journal_files(&ctx).len(), 1);
+    assert!(locked.join("created.md").exists());
+    let done = amend::recover(&ctx, &now()).unwrap();
+    assert_eq!(done.restored.len(), 1);
+    assert!(!locked.join("created.md").exists());
+}
+
+#[test]
+fn a_state_folder_is_bound_to_one_context() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    let state = shared.path().join("state");
+    let open = |dir: &Path| {
+        scaffold::init(dir, false, today()).unwrap();
+        let mut config = Config::load(dir).unwrap();
+        config.state = state.to_string_lossy().into_owned();
+        Context::with_config(dir, config).unwrap()
+    };
+    let a = open(first.path());
+    let b = open(second.path());
+    let made = propose_edit(&a, "ORCHESTRATE.md", "Rule.", |t| format!("{t}\nRule.\n"));
+    let id = made.proposal.id.clone();
+    let refused = |r: Result<(), Error>| {
+        let err = r.unwrap_err();
+        assert!(err.to_string().contains("belongs to the context"), "{err}");
+    };
+    refused(
+        amend::propose_replacements(
+            &b,
+            &[("ORCHESTRATE.md".into(), "# B\n".into())],
+            None,
+            &now(),
+        )
+        .map(|_| ()),
+    );
+    refused(amend::apply(&b, &id, &now()).map(|_| ()));
+    refused(amend::reject(&b, &id, &now()).map(|_| ()));
+    refused(amend::sweep(&b, &now()).map(|_| ()));
+    refused(amend::recover(&b, &now()).map(|_| ()));
+    assert!(
+        !std::fs::read_to_string(second.path().join("ORCHESTRATE.md"))
+            .unwrap()
+            .contains("Rule.")
+    );
+    amend::apply(&a, &id, &now()).unwrap();
+}
+
+#[test]
+fn a_proposal_whose_journal_would_be_unreadable_is_refused() {
+    let (_dir, ctx) = scaffolded();
+    let replacements: Vec<(String, String)> = (0..7000)
+        .map(|n| (format!("ops/archive/2026-01-01-n{n}.md"), "x\n".to_string()))
+        .collect();
+    let err =
+        amend::propose_replacements(&ctx, &replacements, Some("Many files."), &now()).unwrap_err();
+    assert!(err.to_string().contains("journal of"), "{err}");
+    assert!(Store::new(&ctx).list().unwrap().is_empty());
 }
 
 #[test]
