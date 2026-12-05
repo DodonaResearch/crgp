@@ -530,23 +530,112 @@ fn locate_state(state: &str, root: &Path, handle: Option<&Dir>) -> Result<StateL
         ))
     };
     let root_id = handle.and_then(|d| d.id().ok());
-    for prefix in absolute.ancestors() {
-        if prefix_is_root(prefix, root, root_id) {
-            return Err(inside());
+    let resolved = walk_external(&absolute, root, root_id).map_err(|e| match e {
+        Walk::Inside => inside(),
+        Walk::Loop => Error::Config(format!(
+            "state {state} passes through more than {MAX_LINKS} symbolic links"
+        )),
+        Walk::Other(why) => Error::Config(format!("state {state}: {why}")),
+    })?;
+    Ok(StateLocation::Outside(resolved))
+}
+
+pub const MAX_LINKS: usize = 40;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Walk {
+    Inside,
+    Loop,
+    Other(String),
+}
+
+fn is_inside(dir: &Path, root: &Path, root_id: Option<Id>) -> bool {
+    match root_id {
+        Some(id) => dir.ancestors().any(|a| identity(a) == Some(id)),
+        None => dir.starts_with(root),
+    }
+}
+
+fn walk_external(
+    absolute: &Path,
+    root: &Path,
+    root_id: Option<Id>,
+) -> std::result::Result<PathBuf, Walk> {
+    use std::collections::VecDeque;
+    let mut queue: VecDeque<std::ffi::OsString> = absolute
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(n.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    let mut current = PathBuf::from("/");
+    let mut expansions = 0;
+    if is_inside(&current, root, root_id) {
+        return Err(Walk::Inside);
+    }
+    while let Some(part) = queue.pop_front() {
+        if part == "." {
+            continue;
         }
-    }
-    let resolved = resolve(&absolute, true);
-    if resolved.starts_with(root) {
-        return Err(inside());
-    }
-    if let Some(id) = root_id {
-        for ancestor in resolved.ancestors() {
-            if no_follow_identity(ancestor) == Some(id) || identity(ancestor) == Some(id) {
-                return Err(inside());
+        if part == ".." {
+            current.pop();
+            continue;
+        }
+        let next = current.join(&part);
+        if queue.is_empty() {
+            if no_follow_identity(&next).is_some_and(|id| Some(id) == root_id) {
+                return Err(Walk::Inside);
+            }
+            return Ok(next);
+        }
+        match std::fs::symlink_metadata(&next) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut out = next;
+                for rest in queue {
+                    if rest == ".." || rest == "." {
+                        return Err(Walk::Other(
+                            "a missing folder is followed by '.' or '..'".into(),
+                        ));
+                    }
+                    out.push(rest);
+                }
+                return Ok(out);
+            }
+            Err(e) => return Err(Walk::Other(e.to_string())),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                expansions += 1;
+                if expansions > MAX_LINKS {
+                    return Err(Walk::Loop);
+                }
+                let target = std::fs::read_link(&next).map_err(|e| Walk::Other(e.to_string()))?;
+                if target.is_absolute() {
+                    current = PathBuf::from("/");
+                }
+                let parts: Vec<std::ffi::OsString> = target
+                    .components()
+                    .filter_map(|c| match c {
+                        std::path::Component::Normal(n) => Some(n.to_os_string()),
+                        std::path::Component::ParentDir => Some("..".into()),
+                        _ => None,
+                    })
+                    .collect();
+                for p in parts.into_iter().rev() {
+                    queue.push_front(p);
+                }
+            }
+            Ok(meta) if meta.is_dir() => {
+                current = next;
+                if is_inside(&current, root, root_id) {
+                    return Err(Walk::Inside);
+                }
+            }
+            Ok(_) => {
+                return Err(Walk::Other(format!("{} is not a folder", next.display())));
             }
         }
     }
-    Ok(StateLocation::Outside(resolved))
+    Err(Walk::Other("names no folder".into()))
 }
 
 fn no_follow_identity(path: &Path) -> Option<(u64, u64)> {
@@ -554,13 +643,6 @@ fn no_follow_identity(path: &Path) -> Option<(u64, u64)> {
     std::fs::symlink_metadata(path)
         .ok()
         .map(|m| (m.dev(), m.ino()))
-}
-
-fn prefix_is_root(prefix: &Path, root: &Path, root_id: Option<Id>) -> bool {
-    match root_id {
-        Some(id) => identity(prefix) == Some(id),
-        None => prefix == root,
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
