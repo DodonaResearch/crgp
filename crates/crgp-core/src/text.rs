@@ -57,30 +57,48 @@ pub fn code_point(c: char) -> String {
     format!("U+{:04X}", c as u32)
 }
 
+const HIDDEN: &[(u32, u32)] = &[
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x0600, 0x0605),
+    (0x061C, 0x061C),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x2028, 0x202E),
+    (0x2060, 0x206F),
+    (0x2800, 0x2800),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+];
+
 pub fn is_format(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00ad}'
-            | '\u{0600}'..='\u{0605}'
-            | '\u{061c}'
-            | '\u{06dd}'
-            | '\u{070f}'
-            | '\u{0890}'..='\u{0891}'
-            | '\u{08e2}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206f}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
-            | '\u{110bd}'
-            | '\u{110cd}'
-            | '\u{13430}'..='\u{1343f}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e007f}'
-    )
+    let code = c as u32;
+    HIDDEN
+        .binary_search_by(|&(low, high)| {
+            if high < code {
+                std::cmp::Ordering::Less
+            } else if low > code {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
 }
 
 pub fn is_unsafe_control(c: char) -> bool {
@@ -129,6 +147,52 @@ mod tests {
         );
         assert_eq!(escape_terminal("\u{feff}x"), "\\u{feff}x");
         assert!(has_hidden("x\u{2066}y"));
+        for c in [
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{ffa0}',
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180e}',
+            '\u{180f}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{2800}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+            '\u{e0fff}',
+            '\u{1d173}',
+            '\u{fff0}',
+            '\u{00ad}',
+            '\u{061c}',
+        ] {
+            assert!(is_format(c), "{:04X}", c as u32);
+            assert!(
+                escape_terminal(&c.to_string()).starts_with("\\u{"),
+                "{:04X}",
+                c as u32
+            );
+        }
+        for c in [
+            'a',
+            '\u{00a0}',
+            '\u{3000}',
+            '\u{1d159}',
+            '\u{1f600}',
+            '\u{e1000}',
+            '\u{fe10}',
+        ] {
+            assert!(!is_format(c), "{:04X}", c as u32);
+        }
+        let mut sorted = HIDDEN.to_vec();
+        sorted.sort();
+        assert_eq!(sorted, HIDDEN.to_vec());
+        assert!(HIDDEN.windows(2).all(|w| w[0].1 < w[1].0));
         assert!(!has_hidden("plain text\n"));
     }
 
