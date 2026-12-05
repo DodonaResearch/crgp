@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use diffy::patch_set::{FileOperation, ParseOptions, PatchSet};
 use diffy::{DiffOptions, Line, Patch};
 
 use crate::error::{Error, Result};
@@ -124,14 +123,102 @@ pub struct LineCounts {
     pub removed: u64,
 }
 
+struct FilePart<'a> {
+    original: String,
+    modified: String,
+    text: &'a str,
+}
+
+fn hunk_counts(header: &str) -> Result<(usize, usize)> {
+    let bad = || Error::Patch(format!("malformed hunk header {header:?}"));
+    let inner = header
+        .strip_prefix("@@ ")
+        .and_then(|h| h.split(" @@").next())
+        .ok_or_else(bad)?;
+    let mut fields = inner.split_whitespace();
+    let count = |field: Option<&str>, sign: char| -> Result<usize> {
+        let field = field.and_then(|f| f.strip_prefix(sign)).ok_or_else(bad)?;
+        match field.split_once(',') {
+            Some((_, n)) => n.parse().map_err(|_| bad()),
+            None => Ok(1),
+        }
+    };
+    let old = count(fields.next(), '-')?;
+    let new = count(fields.next(), '+')?;
+    Ok((old, new))
+}
+
+fn split_patch(patch: &str) -> Result<Vec<FilePart<'_>>> {
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut offset = 0;
+    for line in patch.split_inclusive('\n') {
+        lines.push((offset, line));
+        offset += line.len();
+    }
+    let body = |line: &str| line.trim_end_matches('\n').to_string();
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let (start, line) = lines[i];
+        if line.trim().is_empty() {
+            i += 1;
+            continue;
+        }
+        let original = line.strip_prefix("--- ").map(body).ok_or_else(|| {
+            Error::Patch(format!("expected a file header, found {:?}", body(line)))
+        })?;
+        let modified = lines
+            .get(i + 1)
+            .and_then(|(_, l)| l.strip_prefix("+++ "))
+            .map(body)
+            .ok_or_else(|| Error::Patch(format!("{original}: missing the +++ header")))?;
+        i += 2;
+        while let Some((_, header)) = lines.get(i).filter(|(_, l)| l.starts_with("@@")) {
+            let (mut old, mut new) = hunk_counts(header.trim_end_matches('\n'))?;
+            i += 1;
+            while old > 0 || new > 0 {
+                let (_, line) = lines.get(i).ok_or_else(|| {
+                    Error::Patch(format!("{original}: the patch ends inside a hunk"))
+                })?;
+                match line.chars().next() {
+                    Some(' ' | '\n') if old > 0 && new > 0 => {
+                        old -= 1;
+                        new -= 1;
+                    }
+                    Some('-') if old > 0 => old -= 1,
+                    Some('+') if new > 0 => new -= 1,
+                    Some('\\') => {}
+                    _ => {
+                        return Err(Error::Patch(format!(
+                            "{original}: unexpected line {:?} inside a hunk",
+                            body(line)
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            if lines.get(i).is_some_and(|(_, l)| l.starts_with('\\')) {
+                i += 1;
+            }
+        }
+        let end = lines.get(i).map(|(o, _)| *o).unwrap_or(patch.len());
+        parts.push(FilePart {
+            original,
+            modified,
+            text: &patch[start..end],
+        });
+    }
+    Ok(parts)
+}
+
+fn parse_part<'a>(part: &FilePart<'a>) -> Result<Patch<'a, str>> {
+    Patch::from_str(part.text).map_err(|e| Error::Patch(format!("{}: {e}", part.modified)))
+}
+
 pub fn count_lines(patch: &str) -> Result<LineCounts> {
     let mut counts = LineCounts::default();
-    for file in PatchSet::parse(patch, ParseOptions::unidiff()) {
-        let file = file.map_err(|e| Error::Patch(e.to_string()))?;
-        let Some(text) = file.patch().as_text() else {
-            continue;
-        };
-        for hunk in text.hunks() {
+    for part in split_patch(patch)? {
+        for hunk in parse_part(&part)?.hunks() {
             for line in hunk.lines() {
                 match line {
                     Line::Insert(_) => counts.added += 1,
@@ -144,20 +231,23 @@ pub fn count_lines(patch: &str) -> Result<LineCounts> {
     Ok(counts)
 }
 
-pub fn touched_paths(patch: &str) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    for file in PatchSet::parse(patch, ParseOptions::unidiff()) {
-        let file = file.map_err(|e| Error::Patch(e.to_string()))?;
-        let path = match file.operation() {
-            FileOperation::Create(p) | FileOperation::Delete(p) => strip_side(p),
-            FileOperation::Modify { modified, .. } => strip_side(modified),
-            FileOperation::Rename { .. } | FileOperation::Copy { .. } => {
-                return Err(Error::Patch("renames and copies are not supported".into()));
+fn part_path(part: &FilePart<'_>) -> Result<String> {
+    match (part.original.as_str(), part.modified.as_str()) {
+        ("/dev/null", "/dev/null") => Err(Error::Patch("a file header names no file".into())),
+        ("/dev/null", m) => Ok(strip_side(m)),
+        (o, "/dev/null") => Ok(strip_side(o)),
+        (o, m) => {
+            let path = strip_side(m);
+            if strip_side(o) != path {
+                return Err(Error::Patch(format!("{path}: renames are not supported")));
             }
-        };
-        out.push(path);
+            Ok(path)
+        }
     }
-    Ok(out)
+}
+
+pub fn touched_paths(patch: &str) -> Result<Vec<String>> {
+    split_patch(patch)?.iter().map(part_path).collect()
 }
 
 pub fn apply_patch<F>(patch: &str, mut read: F) -> Result<Vec<FileChange>>
@@ -165,32 +255,27 @@ where
     F: FnMut(&str) -> Option<String>,
 {
     let mut changes: Vec<FileChange> = Vec::new();
-    for file in PatchSet::parse(patch, ParseOptions::unidiff()) {
-        let file = file.map_err(|e| Error::Patch(e.to_string()))?;
-        let text: &Patch<'_, str> = file
-            .patch()
-            .as_text()
-            .ok_or_else(|| Error::Patch("binary patches are not supported".into()))?;
-        let change = match file.operation() {
-            FileOperation::Create(p) => {
-                let path = strip_side(p);
-                if read(&path).is_some() {
-                    return Err(Error::Patch(format!("{path}: already exists")));
-                }
-                let after =
-                    diffy::apply("", text).map_err(|e| Error::Patch(format!("{path}: {e}")))?;
-                FileChange {
-                    path,
-                    before: None,
-                    after: Some(after),
-                }
+    let mut seen = std::collections::HashSet::new();
+    for part in split_patch(patch)? {
+        let path = part_path(&part)?;
+        let text = parse_part(&part)?;
+        let change = if part.original == "/dev/null" {
+            if read(&path).is_some() {
+                return Err(Error::Conflict(format!("{path}: already exists")));
             }
-            FileOperation::Delete(p) => {
-                let path = strip_side(p);
-                let before = read(&path)
-                    .ok_or_else(|| Error::Conflict(format!("{path}: does not exist")))?;
-                let after = diffy::apply(&before, text)
-                    .map_err(|e| Error::Conflict(format!("{path}: {e}")))?;
+            let after =
+                diffy::apply("", &text).map_err(|e| Error::Conflict(format!("{path}: {e}")))?;
+            FileChange {
+                path,
+                before: None,
+                after: Some(after),
+            }
+        } else {
+            let before =
+                read(&path).ok_or_else(|| Error::Conflict(format!("{path}: does not exist")))?;
+            let after = diffy::apply(&before, &text)
+                .map_err(|e| Error::Conflict(format!("{path}: {e}")))?;
+            if part.modified == "/dev/null" {
                 if !after.is_empty() {
                     return Err(Error::Conflict(format!(
                         "{path}: the file has changed since the patch was made"
@@ -201,27 +286,15 @@ where
                     before: Some(before),
                     after: None,
                 }
-            }
-            FileOperation::Modify { original, modified } => {
-                let path = strip_side(modified);
-                if strip_side(original) != path {
-                    return Err(Error::Patch(format!("{path}: renames are not supported")));
-                }
-                let before = read(&path)
-                    .ok_or_else(|| Error::Conflict(format!("{path}: does not exist")))?;
-                let after = diffy::apply(&before, text)
-                    .map_err(|e| Error::Conflict(format!("{path}: {e}")))?;
+            } else {
                 FileChange {
                     path,
                     before: Some(before),
                     after: Some(after),
                 }
             }
-            FileOperation::Rename { .. } | FileOperation::Copy { .. } => {
-                return Err(Error::Patch("renames and copies are not supported".into()));
-            }
         };
-        if changes.iter().any(|c| c.path == change.path) {
+        if !seen.insert(change.path.clone()) {
             return Err(Error::Patch(format!(
                 "{}: touched twice in one patch",
                 change.path
@@ -334,6 +407,21 @@ mod tests {
         let no_newline = map(&[("x.md", &"x\n".repeat(3000))]);
         let changed = map(&[("x.md", &format!("{}end", "y\n".repeat(3000)))]);
         round_trip(&no_newline, &changed);
+    }
+
+    #[test]
+    fn a_first_file_without_a_final_newline_round_trips() {
+        let current = map(&[("a.md", "one\ntwo"), ("b.md", "x\n")]);
+        let desired = map(&[("a.md", "one\nthree"), ("b.md", "y\n")]);
+        round_trip(&current, &desired);
+        let current = map(&[("a.md", "one\ntwo\n"), ("b.md", "x")]);
+        let desired = map(&[("a.md", "one\ntwo"), ("b.md", "x\nz")]);
+        round_trip(&current, &desired);
+        let big_before: String = (0..3000).map(|n| format!("a{n}\n")).collect();
+        let big_after: String = (0..3000).map(|n| format!("b{n}\n")).collect::<String>() + "end";
+        let current = map(&[("a.md", &big_before), ("b.md", "x\n")]);
+        let desired = map(&[("a.md", &big_after), ("b.md", "y\n")]);
+        round_trip(&current, &desired);
     }
 
     #[test]
