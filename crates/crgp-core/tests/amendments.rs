@@ -2758,3 +2758,41 @@ fn proposal_records_omit_covers_until_and_older_records_still_load() {
     let loaded = Store::new(&ctx).load(&made.proposal.id).unwrap();
     assert_eq!(loaded.covers_until, Some(0.0));
 }
+
+#[test]
+fn a_variation_selector_payload_is_flagged_and_escaped() {
+    let (_dir, ctx) = scaffolded();
+    let payload: String = "secret instruction"
+        .bytes()
+        .map(|b| {
+            if b >= 16 {
+                char::from_u32(0xE0100 + b as u32 - 16).unwrap()
+            } else {
+                char::from_u32(0xFE00 + b as u32).unwrap()
+            }
+        })
+        .collect();
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Hidden.", |t| {
+        format!("{t}\nRelease on Tuesdays.{payload}\n")
+    });
+    assert!(
+        made.proposal
+            .flags()
+            .iter()
+            .any(|f| f.contains("invisible characters")),
+        "{:?}",
+        made.proposal.flags()
+    );
+    let escaped = crgp_core::text::escape_terminal(&payload);
+    assert!(escaped.is_ascii(), "{escaped}");
+    let emoji = propose_edit(&ctx, "OPERATIONS.md", "Emoji.", |t| {
+        format!("{t}\nShip it \u{2705}\u{fe0f}\n")
+    });
+    assert!(
+        emoji
+            .proposal
+            .flags()
+            .iter()
+            .any(|f| f.contains("invisible characters"))
+    );
+}
