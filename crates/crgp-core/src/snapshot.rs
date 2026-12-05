@@ -35,7 +35,7 @@ fn problem(e: ReadError) -> String {
 }
 
 pub fn open_root(ctx: &Context) -> Result<Dir> {
-    Dir::open_root(&ctx.root).map_err(|e| Error::Io {
+    Dir::open_root(ctx.resolved_root()).map_err(|e| Error::Io {
         path: ctx.root.clone(),
         source: e,
     })

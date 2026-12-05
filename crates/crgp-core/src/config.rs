@@ -98,6 +98,8 @@ pub struct Context {
     projects: String,
     archive: String,
     banned: Vec<char>,
+    resolved_root: PathBuf,
+    resolved_state: PathBuf,
 }
 
 impl Context {
@@ -128,6 +130,8 @@ impl Context {
             .iter()
             .map(|s| parse_code_point(s))
             .collect::<Result<Vec<char>>>()?;
+        let resolved_root = resolve(&root, false);
+        let resolved_state = resolve(&configured_state(&root, &config.state), true);
         let ctx = Context {
             root,
             config,
@@ -137,6 +141,8 @@ impl Context {
             projects,
             archive,
             banned,
+            resolved_root,
+            resolved_state,
         };
         ctx.validate_state()?;
         Ok(ctx)
@@ -179,34 +185,30 @@ impl Context {
     }
 
     pub fn state_dir(&self) -> PathBuf {
-        let state = self.config.state.trim();
-        if let Some(rest) = state.strip_prefix("~/") {
-            return home_dir().join(rest);
-        }
-        if state == "~" {
-            return home_dir();
-        }
-        let path = Path::new(state);
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.root.join(path)
-        }
+        self.resolved_state.clone()
+    }
+
+    pub fn resolved_root(&self) -> &Path {
+        &self.resolved_root
     }
 
     fn validate_state(&self) -> Result<()> {
-        let state = lexical_path(&self.state_dir());
-        let root = lexical_path(&self.root);
-        if root.starts_with(&state) {
+        let state = &self.resolved_state;
+        let root = &self.resolved_root;
+        if root.starts_with(state) {
             return Err(Error::Config(format!(
                 "state {} is or contains the context root",
                 self.config.state
             )));
         }
-        if let Ok(rel) = state.strip_prefix(&root) {
-            let rel = rel.to_string_lossy().replace('\\', "/");
-            for other in self.scope_dirs().into_iter().chain(self.root_files()) {
-                if rel == other || under(&rel, other) || under(other, &rel) {
+        let paths: Vec<&str> = self
+            .scope_dirs()
+            .into_iter()
+            .chain(self.root_files())
+            .collect();
+        if let Some(rel) = self.state_rel() {
+            for other in &paths {
+                if rel == *other || under(&rel, other) || under(other, &rel) {
                     return Err(Error::Config(format!(
                         "state {} overlaps the context path {other}",
                         self.config.state
@@ -214,12 +216,30 @@ impl Context {
                 }
             }
         }
+        let state_chain = existing_ids(state);
+        if let Some(state_id) = identity(state)
+            && existing_ids(root).contains(&state_id)
+        {
+            return Err(Error::Config(format!(
+                "state {} is or contains the context root",
+                self.config.state
+            )));
+        }
+        for other in &paths {
+            if let Some(id) = identity(&root.join(other))
+                && state_chain.contains(&id)
+            {
+                return Err(Error::Config(format!(
+                    "state {} overlaps the context path {other}",
+                    self.config.state
+                )));
+            }
+        }
         Ok(())
     }
 
     pub fn state_rel(&self) -> Option<String> {
-        let state = self.state_dir();
-        let rel = state.strip_prefix(&self.root).ok()?;
+        let rel = self.resolved_state.strip_prefix(&self.resolved_root).ok()?;
         Some(rel.to_string_lossy().replace('\\', "/"))
     }
 
@@ -372,6 +392,71 @@ pub fn parse_code_point(value: &str) -> Result<char> {
                 "banned character {value:?} is not a valid code point"
             ))
         })
+}
+
+fn configured_state(root: &Path, state: &str) -> PathBuf {
+    let state = state.trim();
+    if let Some(rest) = state.strip_prefix("~/") {
+        return home_dir().join(rest);
+    }
+    if state == "~" {
+        return home_dir();
+    }
+    let path = Path::new(state);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
+}
+
+pub fn resolve(path: &Path, keep_last: bool) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let normal = lexical_path(&absolute);
+    let (base, last) = match (keep_last, normal.file_name()) {
+        (true, Some(name)) => (
+            normal.parent().map(Path::to_path_buf).unwrap_or_default(),
+            Some(name.to_os_string()),
+        ),
+        _ => (normal.clone(), None),
+    };
+    let mut existing = base.as_path();
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let resolved_base = loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            break real;
+        }
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                missing.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => break existing.to_path_buf(),
+        }
+    };
+    let mut out = resolved_base;
+    for name in missing.into_iter().rev() {
+        out.push(name);
+    }
+    if let Some(name) = last {
+        out.push(name);
+    }
+    out
+}
+
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+fn existing_ids(path: &Path) -> Vec<(u64, u64)> {
+    path.ancestors().filter_map(identity).collect()
 }
 
 fn lexical_path(path: &Path) -> PathBuf {
@@ -530,15 +615,64 @@ mod tests {
     }
 
     #[test]
+    fn overlap_is_detected_through_resolved_paths_and_identities() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ops/inner")).unwrap();
+        let config = Config {
+            state: dir.path().join("ops/inner").to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+        let result = Context::with_config(".", config.clone());
+        std::env::set_current_dir(cwd).unwrap();
+        assert!(result.is_err());
+        let link = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(dir.path().join("ops"), link.path().join("alias")).unwrap();
+        let aliased = Config {
+            state: link
+                .path()
+                .join("alias/inner")
+                .to_string_lossy()
+                .into_owned(),
+            ..Config::default()
+        };
+        assert!(Context::with_config(dir.path(), aliased).is_err());
+    }
+
+    #[test]
+    fn resolution_follows_links_above_the_last_component_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link")).unwrap();
+        let real = std::fs::canonicalize(dir.path().join("real")).unwrap();
+        assert_eq!(
+            resolve(&dir.path().join("link/state"), true),
+            real.join("state")
+        );
+        assert_eq!(
+            resolve(&dir.path().join("link/a/b"), true),
+            real.join("a/b")
+        );
+        assert_eq!(
+            resolve(&dir.path().join("link"), true),
+            std::fs::canonicalize(dir.path()).unwrap().join("link")
+        );
+    }
+
+    #[test]
     fn state_paths_expand() {
         let config = Config {
             state: "/var/lib/crgp".into(),
             ..Config::default()
         };
         let ctx = Context::with_config("/tmp/x", config).unwrap();
-        assert_eq!(ctx.state_dir(), PathBuf::from("/var/lib/crgp"));
+        assert!(ctx.state_dir().ends_with("var/lib/crgp"));
         let ctx = Context::with_config("/tmp/x", Config::default()).unwrap();
-        assert_eq!(ctx.state_dir(), PathBuf::from("/tmp/x/.crgp"));
+        assert_eq!(
+            ctx.state_dir(),
+            resolve(Path::new("/tmp"), false).join("x/.crgp")
+        );
         assert_eq!(ctx.state_rel().as_deref(), Some(".crgp"));
     }
 
