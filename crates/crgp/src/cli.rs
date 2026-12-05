@@ -123,6 +123,8 @@ enum Review {
     Recover,
 }
 
+const SUMMARY_SHOWN: usize = 4000;
+
 pub fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     let root = cli.root.as_deref();
@@ -206,10 +208,10 @@ fn init(root: Option<&Path>, dir: Option<&Path>, force: bool) -> Result<ExitCode
 
 fn print_report(report: &Report) {
     for e in &report.errors {
-        println!("error    {e}");
+        println!("error    {}", escape_line(e));
     }
     for w in &report.warnings {
-        println!("warning  {w}");
+        println!("warning  {}", escape_line(w));
     }
     println!(
         "crgp check: {} error(s), {} warning(s)",
@@ -217,7 +219,7 @@ fn print_report(report: &Report) {
         report.warnings.len()
     );
     let m = &report.measures;
-    let route = m.task_load_max_route.as_deref().unwrap_or("none");
+    let route = escape_line(m.task_load_max_route.as_deref().unwrap_or("none"));
     for (k, v) in [
         ("index_lines", thousands(m.index_lines)),
         ("index_tokens", thousands(m.index_tokens)),
@@ -260,8 +262,8 @@ fn run_search(ctx: &Context, text: &str, scopes: Scopes, json: bool) -> Result<E
     } else {
         for hit in result.hits {
             match hit.heading {
-                Some(h) => println!("{}\t{h}", hit.path),
-                None => println!("{}", hit.path),
+                Some(h) => println!("{}\t{}", escape_line(&hit.path), escape_line(&h)),
+                None => println!("{}", escape_line(&hit.path)),
             }
         }
         if result.truncated {
@@ -282,7 +284,7 @@ fn run_audit(ctx: &Context, json: bool) -> Result<ExitCode> {
     }
     println!(
         "CRGP audit of {} on {} (specification {})",
-        ctx.root.display(),
+        escape_line(&ctx.root.display().to_string()),
         report.date,
         crgp_core::SPEC_VERSION
     );
@@ -294,7 +296,7 @@ fn run_audit(ctx: &Context, json: bool) -> Result<ExitCode> {
         .map(|r| {
             [
                 r.measure.clone(),
-                r.value.clone(),
+                escape_line(&r.value),
                 r.limit.clone(),
                 r.status.as_str().to_string(),
             ]
@@ -335,14 +337,15 @@ fn run_route(ctx: &Context, task: &str, limit: usize, json: bool) -> Result<Exit
     }
     if plan.matches.is_empty() {
         println!(
-            "No topic file matches {task:?}. Read {} and its routing table.",
-            plan.index
+            "No topic file matches {}. Read {} and its routing table.",
+            escape_line(task),
+            escape_line(&plan.index)
         );
         return Ok(ExitCode::SUCCESS);
     }
     println!(
         "Read {} ({} tokens), then:",
-        plan.index,
+        escape_line(&plan.index),
         thousands(plan.index_tokens)
     );
     for m in &plan.matches {
@@ -351,8 +354,8 @@ fn run_route(ctx: &Context, task: &str, limit: usize, json: bool) -> Result<Exit
             "  {:>3}  {:>7} tokens  {}  {}",
             m.score,
             thousands(m.tokens),
-            m.path,
-            label
+            escape_line(&m.path),
+            escape_line(label)
         );
     }
     let first = plan.index_tokens + plan.matches[0].tokens;
@@ -383,11 +386,6 @@ fn run_propose(ctx: &Context, from: &Path, summary: Option<&str>, json: bool) ->
         anyhow::bail!("working copy {} is not a folder", from.display());
     }
     let now = now();
-    match amend::sweep(ctx, &now) {
-        Ok(swept) => report_sweep(&swept, true),
-        Err(crgp_core::Error::Refused(msg)) => eprintln!("crgp: {}", escape_terminal(&msg)),
-        Err(e) => return Err(e.into()),
-    }
     let made = amend::propose_from_dir(ctx, &from, summary, &now)?;
     let p = &made.proposal;
     if json {
@@ -399,7 +397,7 @@ fn run_propose(ctx: &Context, from: &Path, summary: Option<&str>, json: bool) ->
             Store::new(ctx).proposals_dir().display(),
             p.added_lines,
             p.removed_lines,
-            p.files.join(", ")
+            escape_line(&p.files.join(", "))
         );
         for f in p.flags() {
             println!("flag     {}", escape_line(f));
@@ -477,9 +475,12 @@ fn run_review(ctx: &Context, action: Review) -> Result<ExitCode> {
     let store = Store::new(ctx);
     match action {
         Review::List => {
-            let all = store.list()?;
-            if all.is_empty() {
+            let (all, unreadable) = store.list_report()?;
+            if all.is_empty() && unreadable.is_empty() {
                 println!("No proposals.");
+            }
+            for (id, problem) in &unreadable {
+                println!("{}  unreadable  {}", escape_line(id), escape_line(problem));
             }
             for p in all {
                 println!(
@@ -500,29 +501,50 @@ fn run_review(ctx: &Context, action: Review) -> Result<ExitCode> {
         }
         Review::Show { id } => {
             let p = store.load(&id)?;
+            let rule = "=".repeat(72);
+            println!("{rule}");
             println!(
-                "Proposal {} ({}, {}, from {}, +{} -{} lines, {})",
+                "CRGP PROPOSAL {} | {} | {} | +{} -{} lines",
                 p.id,
                 p.status.as_str(),
                 escape_line(&p.date),
-                escape_line(&p.host),
                 p.added_lines,
-                p.removed_lines,
-                escape_line(&p.files.join(", "))
+                p.removed_lines
             );
+            println!("{rule}");
             if let Some(d) = &p.decided {
                 println!("Decided: {}", escape_line(d));
+            }
+            println!("Files:");
+            for f in &p.files {
+                println!("  - {}", escape_line(f));
             }
             for f in p.flags() {
                 println!("WARNING: {}", escape_line(f));
             }
             println!();
-            match store.summary_text(&p) {
-                Some(s) => println!("{}", escape_terminal(s.trim_end())),
-                None => println!("{}", escape_terminal(&p.summary)),
+            println!("Summary written by the proposer (quoted):");
+            let summary: String = p.summary.chars().take(SUMMARY_SHOWN).collect();
+            for line in summary.lines() {
+                println!("  > {}", escape_line(line));
+            }
+            if p.summary.chars().count() > SUMMARY_SHOWN {
+                println!(
+                    "  [summary truncated at {SUMMARY_SHOWN} characters; the full text is in the proposal record]"
+                );
             }
             println!();
+            println!("Patch for proposal {}:", p.id);
             print!("{}", escape_terminal(&store.patch_text(&p)?));
+            println!("{rule}");
+            println!("END OF PROPOSAL {}", p.id);
+            if p.flags().is_empty() {
+                println!("No flags.");
+            }
+            for f in p.flags() {
+                println!("WARNING: {}", escape_line(f));
+            }
+            println!("{rule}");
         }
         Review::Apply { id } => match amend::apply(ctx, &id, &now) {
             Ok(done) => {
