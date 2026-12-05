@@ -76,14 +76,30 @@ pub fn check_query(text: &str) -> Result<()> {
 
 pub fn search(ctx: &Context, text: &str, scopes: Scopes) -> Result<SearchResult> {
     check_query(text)?;
-    let mut hits = search_snapshot(&Snapshot::take(ctx)?, ctx, text, scopes);
     let max = ctx.config.limits.max_search_results;
+    let mut hits = search_bounded(
+        &Snapshot::take(ctx)?,
+        ctx,
+        text,
+        scopes,
+        max.saturating_add(1),
+    );
     let truncated = hits.len() > max;
     hits.truncate(max);
     Ok(SearchResult { hits, truncated })
 }
 
 pub fn search_snapshot(snap: &Snapshot, ctx: &Context, text: &str, scopes: Scopes) -> Vec<Hit> {
+    search_bounded(snap, ctx, text, scopes, usize::MAX)
+}
+
+fn search_bounded(
+    snap: &Snapshot,
+    ctx: &Context,
+    text: &str,
+    scopes: Scopes,
+    stop_at: usize,
+) -> Vec<Hit> {
     let needle = text.to_lowercase();
     let scopes = scopes.or_default();
     let mut files = Vec::new();
@@ -98,6 +114,9 @@ pub fn search_snapshot(snap: &Snapshot, ctx: &Context, text: &str, scopes: Scope
     }
     let mut hits = Vec::new();
     for (rel, content) in files {
+        if hits.len() >= stop_at {
+            break;
+        }
         let (fields, body) = frontmatter::parse_lenient(content);
         if haystack(&fields)
             .iter()
@@ -110,6 +129,9 @@ pub fn search_snapshot(snap: &Snapshot, ctx: &Context, text: &str, scopes: Scope
             continue;
         }
         for line in split_lines(body) {
+            if hits.len() >= stop_at {
+                break;
+            }
             if line.starts_with('#') && line.to_lowercase().contains(&needle) {
                 hits.push(Hit {
                     path: rel.to_string(),

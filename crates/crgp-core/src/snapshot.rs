@@ -25,6 +25,14 @@ pub struct Snapshot {
     pub entries: Vec<SnapEntry>,
     pub missing: Vec<String>,
     pub file_count: usize,
+    pub byte_count: u64,
+}
+
+fn over_budget(ctx: &Context) -> Error {
+    let budget = ctx.config.limits.max_context_bytes;
+    Error::Refused(format!(
+        "the context holds more than {budget} bytes (limits.max_context_bytes); raise the limit or split the context"
+    ))
 }
 
 fn decode(bytes: Vec<u8>) -> std::result::Result<String, String> {
@@ -100,11 +108,8 @@ impl Walker<'_> {
                     let read = dir.read_file(&entry.name, self.ctx.config.limits.max_file_bytes);
                     if let Ok(bytes) = &read {
                         self.bytes = self.bytes.saturating_add(bytes.len() as u64);
-                        let budget = self.ctx.config.limits.max_context_bytes;
-                        if self.bytes > budget {
-                            return Err(Error::Refused(format!(
-                                "the context holds more than {budget} bytes (limits.max_context_bytes); raise the limit or split the context"
-                            )));
+                        if self.bytes > self.ctx.config.limits.max_context_bytes {
+                            return Err(over_budget(self.ctx));
                         }
                     }
                     let content = read.map_err(problem).and_then(decode);
@@ -173,7 +178,9 @@ impl Snapshot {
                 }),
             }
         }
+        let mut bytes = walker.bytes;
         let mut snap = Snapshot {
+            byte_count: 0,
             file_count: walker.count.min(ctx.config.limits.max_files),
             entries: walker.entries,
             missing: Vec::new(),
@@ -186,10 +193,16 @@ impl Snapshot {
                 continue;
             }
             match fsx::read_guarded(root, rel, ctx.config.limits.max_file_bytes, state) {
-                Ok(bytes) => snap.entries.push(SnapEntry {
-                    rel: rel.to_string(),
-                    content: decode(bytes),
-                }),
+                Ok(read) => {
+                    bytes = bytes.saturating_add(read.len() as u64);
+                    if bytes > ctx.config.limits.max_context_bytes {
+                        return Err(over_budget(ctx));
+                    }
+                    snap.entries.push(SnapEntry {
+                        rel: rel.to_string(),
+                        content: decode(read),
+                    });
+                }
                 Err(ReadError::Missing) => snap.missing.push(rel.to_string()),
                 Err(e) => snap.entries.push(SnapEntry {
                     rel: rel.to_string(),
@@ -197,6 +210,7 @@ impl Snapshot {
                 }),
             }
         }
+        snap.byte_count = bytes;
         Ok(snap)
     }
 
@@ -271,8 +285,15 @@ impl Snapshot {
         }
         let mut missing = self.missing.clone();
         let mut count = self.file_count;
+        let mut bytes = self.byte_count;
         let mut created: Vec<String> = Vec::new();
         for change in changes {
+            if let Some(before) = self.text(&change.path) {
+                bytes = bytes.saturating_sub(before.len() as u64);
+            }
+            if let Some(after) = &change.after {
+                bytes = bytes.saturating_add(after.len() as u64);
+            }
             if ctx.walked(&change.path) {
                 let present = self.contains(&change.path);
                 if change.after.is_some() && !present {
@@ -311,6 +332,23 @@ impl Snapshot {
                 .cmp(&b.rel.split('/').collect::<Vec<_>>())
         });
         roots.sort_by_key(|e| root_files.iter().position(|r| *r == e.rel));
+        let budget = ctx.config.limits.max_context_bytes;
+        if bytes > budget {
+            let changed: Vec<&str> = changes
+                .iter()
+                .filter(|c| c.after.is_some())
+                .map(|c| c.path.as_str())
+                .collect();
+            for entry in scoped
+                .iter_mut()
+                .chain(roots.iter_mut())
+                .filter(|e| changed.contains(&e.rel.as_str()))
+            {
+                entry.content = Err(format!(
+                    "would make the context hold {bytes} bytes, over limits.max_context_bytes ({budget})"
+                ));
+            }
+        }
         let max = ctx.config.limits.max_files;
         if count > max {
             for entry in scoped
@@ -328,6 +366,7 @@ impl Snapshot {
             entries: scoped,
             missing,
             file_count: count,
+            byte_count: bytes,
         }
     }
 }

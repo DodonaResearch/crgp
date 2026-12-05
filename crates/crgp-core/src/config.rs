@@ -417,6 +417,7 @@ impl Context {
 }
 
 pub const MAX_DAYS: i64 = 36_500;
+pub const MAX_MCP_CONCURRENCY: usize = 64;
 
 fn validate_limits(limits: &Limits) -> Result<()> {
     let positive = [
@@ -436,6 +437,11 @@ fn validate_limits(limits: &Limits) -> Result<()> {
         if value == 0 {
             return Err(Error::Config(format!("limits.{name} must be at least 1")));
         }
+    }
+    if limits.mcp_concurrency > MAX_MCP_CONCURRENCY {
+        return Err(Error::Config(format!(
+            "limits.mcp_concurrency must be at most {MAX_MCP_CONCURRENCY}"
+        )));
     }
     for (name, value) in [
         ("freshness_days", limits.freshness_days),
@@ -827,6 +833,7 @@ mod tests {
             "[limits]\nfreshness_days = 100000\n",
             "[limits]\nmax_file_bytes = 0\n",
             "[limits]\nchars_per_token = 0\n",
+            "[limits]\nmcp_concurrency = 65\n",
         ] {
             let config = Config::parse(text).unwrap();
             assert!(Context::with_config("/tmp/x", config).is_err(), "{text}");
