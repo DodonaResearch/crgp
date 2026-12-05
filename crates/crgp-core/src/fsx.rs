@@ -124,6 +124,11 @@ pub fn random_suffix() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    static SYNCED: std::cell::RefCell<Vec<DirId>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 #[derive(Debug)]
 pub struct Dir {
     fd: OwnedFd,
@@ -212,7 +217,12 @@ impl Dir {
     pub fn create_dir(&self, name: &str, mode: Mode) -> io::Result<Dir> {
         check_name(name)?;
         match mkdirat(&self.fd, name, mode) {
-            Ok(()) | Err(rustix::io::Errno::EXIST) => self.sub(name),
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {
+                let dir = self.sub(name)?;
+                dir.sync()?;
+                self.sync()?;
+                Ok(dir)
+            }
             Err(e) => Err(e.into()),
         }
     }
@@ -220,7 +230,11 @@ impl Dir {
     pub fn mkdir_exclusive(&self, name: &str, mode: Mode) -> io::Result<bool> {
         check_name(name)?;
         match mkdirat(&self.fd, name, mode) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                self.sub(name)?.sync()?;
+                self.sync()?;
+                Ok(true)
+            }
             Err(rustix::io::Errno::EXIST) => Ok(false),
             Err(e) => Err(e.into()),
         }
@@ -395,6 +409,12 @@ impl Dir {
     }
 
     pub fn sync(&self) -> io::Result<()> {
+        #[cfg(test)]
+        SYNCED.with(|synced| {
+            if let Ok(id) = self.id() {
+                synced.borrow_mut().push(id);
+            }
+        });
         Ok(fsync(&self.fd)?)
     }
 
@@ -448,6 +468,9 @@ pub fn open_guarded(
     forbidden: Option<DirId>,
 ) -> io::Result<Dir> {
     let mut dir = root.try_clone()?;
+    if forbidden.is_some() && Some(dir.id()?) == forbidden {
+        return Err(io::Error::other(InsideState));
+    }
     for part in parts.iter().filter(|p| !p.is_empty()) {
         dir = if create {
             dir.create_dir(part, dir_mode())?
@@ -535,6 +558,41 @@ mod tests {
         );
         let names: Vec<String> = dir.entries().unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(names, vec!["a.md"]);
+    }
+
+    fn synced() -> Vec<DirId> {
+        SYNCED.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
+
+    #[test]
+    fn creating_a_directory_syncs_it_and_its_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_root(root.path()).unwrap();
+        synced();
+        let made = dir.create_dir("new", dir_mode()).unwrap();
+        let log = synced();
+        let parent = dir.id().unwrap();
+        let child = made.id().unwrap();
+        let child_at = log.iter().position(|id| *id == child).unwrap();
+        let parent_at = log.iter().position(|id| *id == parent).unwrap();
+        assert!(child_at < parent_at, "{log:?}");
+        assert!(dir.mkdir_exclusive("other", dir_mode()).unwrap());
+        assert!(synced().contains(&parent));
+        let nested = dir.sub_path("a/b/c", true).unwrap();
+        let log = synced();
+        let a = dir.sub("a").unwrap().id().unwrap();
+        let b = dir.sub_path("a/b", false).unwrap().id().unwrap();
+        for id in [parent, a, b, nested.id().unwrap()] {
+            assert!(log.contains(&id), "{log:?}");
+        }
+    }
+
+    #[test]
+    fn the_starting_directory_is_checked_against_the_forbidden_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_root(root.path()).unwrap();
+        let err = open_guarded(&dir, &[], false, Some(dir.id().unwrap())).unwrap_err();
+        assert!(is_inside_state(&err));
     }
 
     #[test]
