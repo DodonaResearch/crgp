@@ -80,7 +80,11 @@ pub fn timestamp(now: &Zoned) -> String {
 }
 
 pub fn sha256(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
+    sha256_bytes(text.as_bytes())
+}
+
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -151,6 +155,65 @@ impl State {
 
     pub fn proposals_dir(&self) -> PathBuf {
         self.path.join("proposals")
+    }
+}
+
+const IDENTITY: &str = "context.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Identity {
+    pub id: String,
+    pub root_dev: u64,
+    pub root_ino: u64,
+    pub root_path: String,
+}
+
+fn root_path(ctx: &Context) -> String {
+    std::fs::canonicalize(&ctx.root)
+        .unwrap_or_else(|_| ctx.root.clone())
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub fn bind(ctx: &Context, root: &Dir, state: &State) -> Result<Identity> {
+    let (root_dev, root_ino) = root.id().map_err(|e| io_err(&ctx.root, e))?;
+    let base = state.path.join(IDENTITY);
+    loop {
+        match state.dir.read_file(IDENTITY, RECORD_LIMIT) {
+            Ok(bytes) => {
+                let identity: Identity = serde_json::from_slice(&bytes)
+                    .map_err(|e| Error::Proposal(format!("{}: {e}", base.display())))?;
+                if (identity.root_dev, identity.root_ino) != (root_dev, root_ino) {
+                    return Err(Error::Refused(format!(
+                        "the state folder {} belongs to the context at {}, not to this one at {}; give each context its own state folder",
+                        state.path.display(),
+                        identity.root_path,
+                        root_path(ctx)
+                    )));
+                }
+                return Ok(identity);
+            }
+            Err(ReadError::Missing) => {
+                let identity = Identity {
+                    id: fsx::random_suffix(),
+                    root_dev,
+                    root_ino,
+                    root_path: root_path(ctx),
+                };
+                let mut text = serde_json::to_string_pretty(&identity)?;
+                text.push('\n');
+                match state.dir.write_new(IDENTITY, text.as_bytes()) {
+                    Ok(()) => {
+                        state.dir.sync().map_err(|e| io_err(&base, e))?;
+                        return Ok(identity);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(io_err(&base, e)),
+                }
+            }
+            Err(e) => return Err(read_err(&base, e)),
+        }
     }
 }
 
@@ -545,9 +608,11 @@ fn publish(
     }
     worst.decided = Some(timestamp(now));
     check_artefacts(ctx, &artefacts(&worst, &report, &patch, &bases)?)?;
+    check_journal_size(&changes)?;
     let state = State::open_in(ctx, root, true)?
         .ok_or_else(|| Error::Proposal("no state folder".into()))?;
     let _lock = state.lock()?;
+    bind(ctx, root, &state)?;
     let existing = list_from(&state)?;
     let waiting = existing
         .iter()
@@ -816,6 +881,7 @@ pub enum Point<'a> {
     BeforeCommit { index: usize, path: &'a str },
     BeforeSync { index: usize, path: &'a str },
     BeforeArchive,
+    RecoverSync { path: &'a str },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -831,6 +897,9 @@ pub enum Phase {
 #[serde(deny_unknown_fields)]
 pub struct Journal {
     pub proposal: String,
+    pub context: String,
+    pub root_dev: u64,
+    pub root_ino: u64,
     pub phase: Phase,
     pub backup: Option<String>,
     pub changes: Vec<JournalChange>,
@@ -842,7 +911,42 @@ pub struct JournalChange {
     pub path: String,
     pub existed_before: bool,
     pub exists_after: bool,
+    pub base_sha256: Option<String>,
+    pub after_sha256: Option<String>,
     pub staged: Option<String>,
+}
+
+fn journal_change(c: &FileChange, staged: Option<String>) -> JournalChange {
+    JournalChange {
+        path: c.path.clone(),
+        existed_before: c.before.is_some(),
+        exists_after: c.after.is_some(),
+        base_sha256: c.before.as_deref().map(sha256),
+        after_sha256: c.after.as_deref().map(sha256),
+        staged,
+    }
+}
+
+fn check_journal_size(changes: &[FileChange]) -> Result<()> {
+    let largest = Journal {
+        proposal: "00000000-0000".into(),
+        context: "0".repeat(24),
+        root_dev: u64::MAX,
+        root_ino: u64::MAX,
+        phase: Phase::Committing,
+        backup: Some(format!("00000000-0000-00000000-000000-{}", "0".repeat(6))),
+        changes: changes
+            .iter()
+            .map(|c| journal_change(c, Some(format!(".crgp-stage-{}", "0".repeat(24)))))
+            .collect(),
+    };
+    let size = serde_json::to_string_pretty(&largest)?.len() as u64;
+    if size > RECORD_LIMIT {
+        return Err(Error::Refused(format!(
+            "applying this change would need a journal of {size} bytes, over the {RECORD_LIMIT} byte limit recovery can read; split it into smaller proposals"
+        )));
+    }
+    Ok(())
 }
 
 const JOURNAL: &str = "journal";
@@ -915,9 +1019,21 @@ fn finish_committed(state: &State, journal: &Journal, now: &Zoned) -> Result<()>
     remove_journal(state, &journal.proposal)
 }
 
-fn journal_gate(root: &Dir, state: &State, now: &Zoned) -> Result<()> {
+fn check_journal_owner(root: &Dir, identity: &Identity, journal: &Journal) -> Result<()> {
+    let root_id = root.id().ok();
+    if journal.context != identity.id || root_id != Some((journal.root_dev, journal.root_ino)) {
+        return Err(Error::Refused(format!(
+            "the journal for {} was written for another context; refusing to act on it",
+            journal.proposal
+        )));
+    }
+    Ok(())
+}
+
+fn journal_gate(root: &Dir, state: &State, identity: &Identity, now: &Zoned) -> Result<()> {
     let state_id = state.dir.id().ok();
     for journal in read_journals(state)? {
+        check_journal_owner(root, identity, &journal)?;
         match journal.phase {
             Phase::Prepared => {
                 discard_staged(root, &journal, state_id);
@@ -1003,7 +1119,8 @@ pub fn apply_with_hook(
     let state = State::open_in(ctx, &root, false)?
         .ok_or_else(|| Error::Proposal(format!("no proposal {id}")))?;
     let _lock = state.lock()?;
-    journal_gate(&root, &state, now)?;
+    let identity = bind(ctx, &root, &state)?;
+    journal_gate(&root, &state, &identity, now)?;
     let state_id = state.dir.id().ok();
     let mut proposal = load_from(&state, id)?;
     if proposal.status != Status::Proposed {
@@ -1022,6 +1139,7 @@ pub fn apply_with_hook(
         }
         Err(e) => return Err(e),
     };
+    check_journal_size(&changes)?;
     check_collisions(&root, &snap, &changes).map_err(|e| Error::Refused(e.to_string()))?;
     let report = trial(ctx, &root, &snap, &changes, now);
     if !report.ok() {
@@ -1062,6 +1180,9 @@ pub fn apply_with_hook(
     let mut staged: Vec<Staged> = Vec::new();
     let mut journal = Journal {
         proposal: id.to_string(),
+        context: identity.id.clone(),
+        root_dev: identity.root_dev,
+        root_ino: identity.root_ino,
         phase: Phase::Prepared,
         backup: needs_backup.then(|| backup_name.clone()),
         changes: Vec::new(),
@@ -1096,12 +1217,7 @@ pub fn apply_with_hook(
         })();
         match step {
             Ok(s) => {
-                journal.changes.push(JournalChange {
-                    path: c.path.clone(),
-                    existed_before: c.before.is_some(),
-                    exists_after: c.after.is_some(),
-                    staged: s.staged.clone(),
-                });
+                journal.changes.push(journal_change(c, s.staged.clone()));
                 staged.push(s);
             }
             Err(e) => {
@@ -1169,7 +1285,11 @@ pub fn apply_with_hook(
             }
             let undone = match &c.before {
                 Some(text) => s.dir.write_atomic(&s.name, text.as_bytes()),
-                None => s.dir.remove_file(&s.name).and_then(|()| s.dir.sync()),
+                None => match s.dir.remove_file(&s.name) {
+                    Ok(()) => s.dir.sync(),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => s.dir.sync(),
+                    Err(e) => Err(e),
+                },
             };
             if let Err(err) = undone {
                 rollback_errors.push(format!("{}: {err}", c.path));
@@ -1227,17 +1347,28 @@ pub struct Recovered {
     pub restored: Vec<String>,
     pub finished: Vec<String>,
     pub discarded: Vec<String>,
+    pub unresolved: Vec<(String, Vec<String>)>,
 }
 
 pub fn recover(ctx: &Context, now: &Zoned) -> Result<Recovered> {
+    recover_with_hook(ctx, now, &mut |_| Ok(()))
+}
+
+pub fn recover_with_hook(
+    ctx: &Context,
+    now: &Zoned,
+    hook: &mut dyn FnMut(Point<'_>) -> io::Result<()>,
+) -> Result<Recovered> {
     let mut out = Recovered::default();
     let root = open_root(ctx)?;
     let Some(state) = State::open_in(ctx, &root, false)? else {
         return Ok(out);
     };
     let _lock = state.lock()?;
+    let identity = bind(ctx, &root, &state)?;
     let state_id = state.dir.id().ok();
     for journal in read_journals(&state)? {
+        check_journal_owner(&root, &identity, &journal)?;
         match journal.phase {
             Phase::Prepared => {
                 discard_staged(&root, &journal, state_id);
@@ -1249,10 +1380,14 @@ pub fn recover(ctx: &Context, now: &Zoned) -> Result<Recovered> {
                 out.finished.push(journal.proposal);
             }
             Phase::Committing => {
-                restore(&root, &state, &journal, state_id)?;
-                discard_staged(&root, &journal, state_id);
-                remove_journal(&state, &journal.proposal)?;
-                out.restored.push(journal.proposal);
+                let unexpected = restore(&root, &state, &journal, state_id, hook)?;
+                if unexpected.is_empty() {
+                    discard_staged(&root, &journal, state_id);
+                    remove_journal(&state, &journal.proposal)?;
+                    out.restored.push(journal.proposal);
+                } else {
+                    out.unresolved.push((journal.proposal, unexpected));
+                }
             }
         }
     }
@@ -1264,37 +1399,67 @@ fn restore(
     state: &State,
     journal: &Journal,
     state_id: Option<fsx::DirId>,
-) -> Result<()> {
-    let backups = match &journal.backup {
-        Some(name) => Some(
-            state
-                .sub("backups", false)?
-                .ok_or_else(|| Error::Proposal("backups folder missing".into()))?
-                .sub(name)
-                .map_err(|e| io_err(&state.path.join("backups").join(name), e))?,
-        ),
-        None => None,
+    hook: &mut dyn FnMut(Point<'_>) -> io::Result<()>,
+) -> Result<Vec<String>> {
+    let backups = || -> Result<Dir> {
+        let name = journal
+            .backup
+            .as_deref()
+            .ok_or_else(|| Error::Proposal("the journal records no backup".into()))?;
+        state
+            .sub("backups", false)?
+            .ok_or_else(|| Error::Proposal("backups folder missing".into()))?
+            .sub(name)
+            .map_err(|e| io_err(&state.path.join("backups").join(name), e))
     };
+    let mut unexpected = Vec::new();
     for c in &journal.changes {
         let (parents, name) = parts_of(&c.path);
         let fail = |e: io::Error| io_err(Path::new(&c.path), e);
-        if c.existed_before {
-            let backup = backups
-                .as_ref()
-                .ok_or_else(|| Error::Proposal(format!("no backup recorded for {}", c.path)))?;
-            let bytes = fsx::read_rel(backup, &c.path, u64::MAX)
-                .map_err(|e| Error::Proposal(format!("backup of {}: {e}", c.path)))?;
-            let dir = fsx::open_guarded(root, &parents, true, state_id).map_err(fail)?;
-            dir.write_atomic(name, &bytes).map_err(fail)?;
-        } else if let Ok(dir) = fsx::open_guarded(root, &parents, false, state_id)
-            && dir.kind(name).map_err(fail)? == Some(EntryKind::File)
-        {
-            dir.remove_file(name)
-                .and_then(|()| dir.sync())
-                .map_err(fail)?;
+        let dir = fsx::open_guarded(root, &parents, false, state_id).map_err(fail)?;
+        let current = match dir.kind(name).map_err(fail)? {
+            None => None,
+            Some(EntryKind::File) => Some(
+                dir.read_file(name, u64::MAX)
+                    .map_err(|e| Error::Proposal(format!("{}: {e}", c.path)))?,
+            ),
+            Some(_) => {
+                unexpected.push(format!("{} is no longer a regular file", c.path));
+                continue;
+            }
+        };
+        let hash = current.as_deref().map(sha256_bytes);
+        let base = c.base_sha256.as_deref();
+        let after = c.after_sha256.as_deref();
+        match (hash.as_deref(), base, after) {
+            (Some(h), Some(b), _) if h == b => {}
+            (Some(h), _, Some(a)) if h == a => {
+                if c.existed_before {
+                    let bytes = fsx::read_rel(&backups()?, &c.path, u64::MAX)
+                        .map_err(|e| Error::Proposal(format!("backup of {}: {e}", c.path)))?;
+                    dir.write_atomic(name, &bytes).map_err(fail)?;
+                } else {
+                    dir.remove_file(name).map_err(fail)?;
+                }
+            }
+            (None, Some(_), None) => {
+                let bytes = fsx::read_rel(&backups()?, &c.path, u64::MAX)
+                    .map_err(|e| Error::Proposal(format!("backup of {}: {e}", c.path)))?;
+                dir.write_atomic(name, &bytes).map_err(fail)?;
+            }
+            (None, None, _) => {}
+            _ => {
+                unexpected.push(format!(
+                    "{} holds content that is neither its state before the apply nor after it; left for the steward",
+                    c.path
+                ));
+                continue;
+            }
         }
+        hook(Point::RecoverSync { path: &c.path }).map_err(fail)?;
+        dir.sync().map_err(fail)?;
     }
-    Ok(())
+    Ok(unexpected)
 }
 
 pub fn reject(ctx: &Context, id: &str, now: &Zoned) -> Result<Proposal> {
@@ -1303,7 +1468,8 @@ pub fn reject(ctx: &Context, id: &str, now: &Zoned) -> Result<Proposal> {
     let state = State::open_in(ctx, &root, false)?
         .ok_or_else(|| Error::Proposal(format!("no proposal {id}")))?;
     let _lock = state.lock()?;
-    journal_gate(&root, &state, now)?;
+    let identity = bind(ctx, &root, &state)?;
+    journal_gate(&root, &state, &identity, now)?;
     let mut proposal = load_from(&state, id)?;
     if proposal.status != Status::Proposed {
         return Err(Error::Refused(format!(
@@ -1345,7 +1511,8 @@ pub fn sweep(ctx: &Context, now: &Zoned) -> Result<Sweep> {
         return Ok(out);
     };
     let _lock = state.lock()?;
-    journal_gate(&root, &state, now)?;
+    let identity = bind(ctx, &root, &state)?;
+    journal_gate(&root, &state, &identity, now)?;
     let snap = Snapshot::take_from(ctx, &root)?;
     for mut proposal in list_from(&state)? {
         if !is_stalled(ctx, &proposal, now) {
