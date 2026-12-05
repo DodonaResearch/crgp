@@ -118,7 +118,14 @@ impl State {
         let path = ctx.state_dir();
         let opened = match ctx.state_rel().filter(|r| !r.is_empty()) {
             Some(rel) => root.sub_path(&rel, create),
-            None => Dir::open_absolute(&path, create),
+            None => match ctx.external_state(create) {
+                Ok(Some(dir)) => Ok(dir),
+                Ok(None) => Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "state folder missing",
+                )),
+                Err(e) => Err(e),
+            },
         };
         match opened {
             Ok(dir) => Ok(Some(State { dir, path })),
@@ -951,6 +958,7 @@ pub enum Phase {
     Committing,
     Committed,
     Archived,
+    Rejected,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1086,8 +1094,13 @@ fn finish_committed(
     hook: &mut dyn FnMut(Point<'_>) -> io::Result<()>,
 ) -> Result<()> {
     let mut proposal = load_from(state, &journal.proposal)?;
+    let target = if journal.phase == Phase::Rejected {
+        Status::Rejected
+    } else {
+        Status::Applied
+    };
     if proposal.status == Status::Proposed {
-        proposal.status = Status::Applied;
+        proposal.status = target;
         proposal.decided = Some(timestamp(now));
         save_record_hooked(state, &proposal, hook)?;
     } else {
@@ -1120,7 +1133,7 @@ fn journal_gate(root: &Dir, state: &State, identity: &Identity, now: &Zoned) -> 
                 discard_staged(root, &journal, state_id)?;
                 remove_journal(state, &journal.proposal)?;
             }
-            Phase::Committed | Phase::Archived => {
+            Phase::Committed | Phase::Archived | Phase::Rejected => {
                 finish_committed(state, &journal, now, &mut |_| Ok(()))?
             }
             Phase::Committing => {
@@ -1458,12 +1471,19 @@ pub fn recover_with_hook(
                 remove_journal(&state, &journal.proposal)?;
                 out.discarded.push(journal.proposal);
             }
-            Phase::Committed | Phase::Archived => {
+            Phase::Committed | Phase::Archived | Phase::Rejected => {
                 finish_committed(&state, &journal, now, hook)?;
                 out.finished.push(journal.proposal);
             }
             Phase::Committing => {
-                let unexpected = restore(&root, &state, &journal, state_id, hook)?;
+                let unexpected = restore(
+                    &root,
+                    &state,
+                    &journal,
+                    state_id,
+                    ctx.config.limits.max_file_bytes,
+                    hook,
+                )?;
                 if unexpected.is_empty() {
                     discard_staged(&root, &journal, state_id)?;
                     remove_journal(&state, &journal.proposal)?;
@@ -1477,11 +1497,32 @@ pub fn recover_with_hook(
     Ok(out)
 }
 
+fn verified_backup(backups: &Dir, c: &JournalChange, max: u64) -> Result<Option<Vec<u8>>> {
+    let bytes = match fsx::read_rel(backups, &c.path, max) {
+        Ok(bytes) => bytes,
+        Err(ReadError::Io(e)) => return Err(io_err(Path::new(&c.path), e)),
+        Err(_) => return Ok(None),
+    };
+    let matches = c
+        .base_sha256
+        .as_deref()
+        .is_some_and(|base| sha256_bytes(&bytes) == base);
+    Ok(matches.then_some(bytes))
+}
+
+fn damaged(c: &JournalChange) -> String {
+    format!(
+        "the backup of {} is missing or does not match the content recorded before the apply; the live file was left as it is",
+        c.path
+    )
+}
+
 fn restore(
     root: &Dir,
     state: &State,
     journal: &Journal,
     state_id: Option<fsx::DirId>,
+    max: u64,
     hook: &mut dyn FnMut(Point<'_>) -> io::Result<()>,
 ) -> Result<Vec<String>> {
     let backups = || -> Result<Dir> {
@@ -1518,16 +1559,20 @@ fn restore(
             (Some(h), Some(b), _) if h == b => {}
             (Some(h), _, Some(a)) if h == a => {
                 if c.existed_before {
-                    let bytes = fsx::read_rel(&backups()?, &c.path, u64::MAX)
-                        .map_err(|e| Error::Proposal(format!("backup of {}: {e}", c.path)))?;
+                    let Some(bytes) = verified_backup(&backups()?, c, max)? else {
+                        unexpected.push(damaged(c));
+                        continue;
+                    };
                     dir.write_atomic(name, &bytes).map_err(fail)?;
                 } else {
                     dir.remove_file(name).map_err(fail)?;
                 }
             }
             (None, Some(_), None) => {
-                let bytes = fsx::read_rel(&backups()?, &c.path, u64::MAX)
-                    .map_err(|e| Error::Proposal(format!("backup of {}: {e}", c.path)))?;
+                let Some(bytes) = verified_backup(&backups()?, c, max)? else {
+                    unexpected.push(damaged(c));
+                    continue;
+                };
                 dir.write_atomic(name, &bytes).map_err(fail)?;
             }
             (None, None, _) => {}
@@ -1546,6 +1591,15 @@ fn restore(
 }
 
 pub fn reject(ctx: &Context, id: &str, now: &Zoned) -> Result<Proposal> {
+    reject_with_hook(ctx, id, now, &mut |_| Ok(()))
+}
+
+pub fn reject_with_hook(
+    ctx: &Context,
+    id: &str,
+    now: &Zoned,
+    hook: &mut dyn FnMut(Point<'_>) -> io::Result<()>,
+) -> Result<Proposal> {
     check_id(id)?;
     let root = open_root(ctx)?;
     let state = State::open_in(ctx, &root, false)?
@@ -1560,10 +1614,30 @@ pub fn reject(ctx: &Context, id: &str, now: &Zoned) -> Result<Proposal> {
             proposal.status.as_str()
         )));
     }
+    write_journal(
+        &state,
+        &Journal {
+            proposal: id.to_string(),
+            context: identity.id.clone(),
+            root_dev: identity.root_dev,
+            root_ino: identity.root_ino,
+            phase: Phase::Rejected,
+            backup: None,
+            changes: Vec::new(),
+        },
+    )?;
     proposal.status = Status::Rejected;
     proposal.decided = Some(timestamp(now));
-    save_record(&state, &proposal)?;
-    archive(&state, &proposal)?;
+    save_record_hooked(&state, &proposal, hook)?;
+    let archived = hook(Point::BeforeArchive)
+        .map_err(|e| io_err(&state.path.join("archive"), e))
+        .and_then(|()| archive(&state, &proposal));
+    if let Err(e) = archived {
+        return Err(Error::Refused(format!(
+            "{id} was rejected, but archiving it failed ({e}); the journal records the rejection and the next review command finishes it"
+        )));
+    }
+    remove_journal(&state, id)?;
     Ok(proposal)
 }
 
