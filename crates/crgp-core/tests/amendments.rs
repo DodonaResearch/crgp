@@ -1500,32 +1500,32 @@ fn an_in_context_state_path_never_follows_a_symlink() {
     let (dir, ctx) = scaffolded();
     let outside = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(outside.path(), dir.path().join("cache")).unwrap();
-    for state in [
-        "cache/state".to_string(),
-        dir.path()
-            .join("cache/state")
-            .to_string_lossy()
-            .into_owned(),
-    ] {
-        let linked = with_limits(&ctx, |c| c.state = state.clone());
-        assert!(matches!(
-            linked.state_location(),
-            crgp_core::config::StateLocation::Inside(_)
-        ));
-        let err = amend::propose_replacements(
-            &linked,
-            &[("ORCHESTRATE.md".into(), "# Changed\n".into())],
-            None,
-            &now(),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("symbolic link"), "{state}: {err}");
-        assert_eq!(
-            std::fs::read_dir(outside.path()).unwrap().count(),
-            0,
-            "{state}"
-        );
-    }
+    let mut absolute = ctx.config.clone();
+    absolute.state = dir
+        .path()
+        .join("cache/state")
+        .to_string_lossy()
+        .into_owned();
+    let err = Context::with_config(dir.path(), absolute).unwrap_err();
+    assert!(
+        err.to_string().contains("relative to the context root"),
+        "{err}"
+    );
+    let state = "cache/state";
+    let linked = with_limits(&ctx, |c| c.state = state.to_string());
+    assert!(matches!(
+        linked.state_location(),
+        crgp_core::config::StateLocation::Inside(_)
+    ));
+    let err = amend::propose_replacements(
+        &linked,
+        &[("ORCHESTRATE.md".into(), "# Changed\n".into())],
+        None,
+        &now(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("symbolic link"), "{state}: {err}");
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -1542,4 +1542,184 @@ fn operations_stay_on_the_root_that_was_opened() {
     assert!(moved.join(".crgp/proposals").is_dir());
     assert!(!dir.path().join(".crgp").exists());
     std::fs::remove_dir_all(&moved).unwrap();
+}
+
+#[test]
+fn init_refuses_a_symlinked_root() {
+    let outside = tempfile::tempdir().unwrap();
+    let place = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), place.path().join("ctx")).unwrap();
+    assert!(scaffold::init(&place.path().join("ctx"), false, today()).is_err());
+    assert!(scaffold::init(&place.path().join("ctx"), true, today()).is_err());
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn init_refuses_a_symlinked_folder_inside_the_scaffold() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("ops")).unwrap();
+    for force in [false, true] {
+        let err = scaffold::init(dir.path(), force, today()).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+    }
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    assert!(!dir.path().join("OPERATIONS.md").exists());
+}
+
+#[test]
+fn init_refuses_symlinked_and_hard_linked_destinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir_in(dir.path().parent().unwrap()).unwrap();
+    let victim = outside.path().join("victim.md");
+    std::fs::write(&victim, "keep").unwrap();
+    std::os::unix::fs::symlink(&victim, dir.path().join("OPERATIONS.md")).unwrap();
+    for force in [false, true] {
+        let err = scaffold::init(dir.path(), force, today()).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+    }
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    std::fs::remove_file(dir.path().join("OPERATIONS.md")).unwrap();
+    if std::fs::hard_link(&victim, dir.path().join("OPERATIONS.md")).is_ok() {
+        let err = scaffold::init(dir.path(), true, today()).unwrap_err();
+        assert!(err.to_string().contains("hard link"), "{err}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    }
+    assert!(!dir.path().join("ORCHESTRATE.md").exists());
+}
+
+#[test]
+fn init_with_force_replaces_ordinary_files_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    scaffold::init(dir.path(), false, today()).unwrap();
+    std::fs::write(dir.path().join("ORCHESTRATE.md"), "# Mine\n").unwrap();
+    scaffold::init(dir.path(), true, today()).unwrap();
+    assert!(
+        std::fs::read_to_string(dir.path().join("ORCHESTRATE.md"))
+            .unwrap()
+            .starts_with("# Orchestration")
+    );
+}
+
+#[test]
+fn external_state_stays_on_the_handle_opened_with_the_context() {
+    let place = tempfile::tempdir().unwrap();
+    let root = place.path().join("ctx");
+    let state = place.path().join("state");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&state).unwrap();
+    scaffold::init(&root, false, today()).unwrap();
+    std::fs::write(
+        root.join("crgp.toml"),
+        format!("state = \"{}\"\n", state.display()),
+    )
+    .unwrap();
+    let ctx = Context::open(&root).unwrap();
+    std::fs::rename(&root, place.path().join("ctx-moved")).unwrap();
+    std::fs::rename(&state, place.path().join("state-moved")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&state).unwrap();
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Rule.", |t| format!("{t}\nRule.\n"));
+    let id = made.proposal.id.clone();
+    assert!(
+        place
+            .path()
+            .join("state-moved/proposals")
+            .join(&id)
+            .is_dir()
+    );
+    assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+    amend::apply(&ctx, &id, &now()).unwrap();
+    assert!(
+        std::fs::read_to_string(place.path().join("ctx-moved/ORCHESTRATE.md"))
+            .unwrap()
+            .contains("Rule.")
+    );
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+}
+
+#[test]
+fn a_damaged_backup_is_never_restored() {
+    let (_dir, ctx) = scaffolded();
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Rule.", |t| format!("{t}\nRule.\n"));
+    let original = std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap();
+    let applied = format!("{original}\nRule.\n");
+    let backup = ctx.state_dir().join("backups").join("manual");
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::write(backup.join("ORCHESTRATE.md"), "corrupted\n").unwrap();
+    std::fs::write(ctx.root.join("ORCHESTRATE.md"), &applied).unwrap();
+    write_manual_journal(
+        &ctx,
+        &made.proposal.id,
+        vec![change("ORCHESTRATE.md", Some(&original), Some(&applied))],
+        Some("manual"),
+    );
+    let done = amend::recover(&ctx, &now()).unwrap();
+    assert!(done.restored.is_empty());
+    assert_eq!(done.unresolved.len(), 1);
+    assert!(
+        done.unresolved[0].1[0].contains("backup"),
+        "{:?}",
+        done.unresolved
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        applied
+    );
+    assert_eq!(journal_files(&ctx).len(), 1);
+    std::fs::write(backup.join("ORCHESTRATE.md"), &original).unwrap();
+    let done = amend::recover(&ctx, &now()).unwrap();
+    assert_eq!(done.restored.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn a_rejection_whose_archive_fails_is_finished_later() {
+    let (_dir, ctx) = scaffolded();
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Rule.", |t| format!("{t}\nRule.\n"));
+    let id = made.proposal.id.clone();
+    let err = amend::reject_with_hook(&ctx, &id, &now(), &mut |point| {
+        if point == Point::BeforeArchive {
+            return Err(std::io::Error::other("simulated archive failure"));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("was rejected"), "{err}");
+    assert_eq!(Store::new(&ctx).load(&id).unwrap().status, Status::Rejected);
+    let journal = std::fs::read_to_string(journal_dir(&ctx).join(format!("{id}.json"))).unwrap();
+    assert!(journal.contains("\"rejected\""), "{journal}");
+    assert!(!Store::new(&ctx).archive_dir().join(&id).exists());
+    let done = amend::recover(&ctx, &now()).unwrap();
+    assert_eq!(done.finished, vec![id.clone()]);
+    assert!(journal_files(&ctx).is_empty());
+    assert!(
+        Store::new(&ctx)
+            .archive_dir()
+            .join(&id)
+            .join(format!("{id}.json"))
+            .is_file()
+    );
+    assert_eq!(Store::new(&ctx).load(&id).unwrap().status, Status::Rejected);
+
+    let other = propose_edit(&ctx, "OPERATIONS.md", "Other.", |t| {
+        format!("{t}\nOther.\n")
+    });
+    let err = amend::reject_with_hook(&ctx, &other.proposal.id, &now(), &mut |point| {
+        if matches!(point, Point::BeforeRecordSync { .. }) {
+            return Err(std::io::Error::other("simulated fsync failure"));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("simulated fsync failure"), "{err}");
+    amend::sweep(&ctx, &now()).unwrap();
+    assert!(journal_files(&ctx).is_empty());
+    assert_eq!(
+        Store::new(&ctx).load(&other.proposal.id).unwrap().status,
+        Status::Rejected
+    );
 }
