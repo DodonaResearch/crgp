@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result, io_at};
+use crate::fsx::{Dir, ReadError};
 use crate::model::Kind;
+use std::sync::Arc;
 
 pub const CONFIG_FILE: &str = "crgp.toml";
 pub const ROOT_ENV: &str = "CRGP_ROOT";
@@ -99,18 +101,74 @@ pub struct Context {
     archive: String,
     banned: Vec<char>,
     resolved_root: PathBuf,
-    resolved_state: PathBuf,
+    handle: Option<Arc<Dir>>,
+    state: StateLocation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateLocation {
+    Inside(String),
+    Outside(PathBuf),
+}
+
+fn root_error(path: &Path, e: std::io::Error) -> Error {
+    Error::Config(format!("context root {}: {e}", path.display()))
+}
+
+pub fn open_root_handle(path: &Path) -> std::io::Result<(PathBuf, Dir)> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    match absolute.components().next_back() {
+        Some(std::path::Component::Normal(name)) => {
+            let name = name.to_str().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "root is not UTF-8")
+            })?;
+            let parent = absolute.parent().unwrap_or(Path::new("/"));
+            let real_parent = std::fs::canonicalize(parent)?;
+            let dir = Dir::open_root(&real_parent)?.sub(name)?;
+            Ok((real_parent.join(name), dir))
+        }
+        _ => {
+            let real = std::fs::canonicalize(&absolute)?;
+            let dir = Dir::open_root(&real)?;
+            Ok((real, dir))
+        }
+    }
 }
 
 impl Context {
     pub fn open(root: impl Into<PathBuf>) -> Result<Context> {
         let root = root.into();
-        let config = Config::load(&root)?;
-        Context::with_config(root, config)
+        let (resolved, dir) = open_root_handle(&root).map_err(|e| root_error(&root, e))?;
+        let config = match dir.read_file(CONFIG_FILE, 1_048_576) {
+            Ok(bytes) => Config::parse(
+                &String::from_utf8(bytes)
+                    .map_err(|_| Error::Config(format!("{CONFIG_FILE} is not valid UTF-8")))?,
+            )?,
+            Err(ReadError::Missing) => Config::default(),
+            Err(e) => return Err(Error::Config(format!("{CONFIG_FILE} {e}"))),
+        };
+        Context::build(root, config, Some((resolved, Arc::new(dir))))
     }
 
     pub fn with_config(root: impl Into<PathBuf>, config: Config) -> Result<Context> {
         let root = root.into();
+        let opened = match open_root_handle(&root) {
+            Ok((resolved, dir)) => Some((resolved, Arc::new(dir))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(root_error(&root, e)),
+        };
+        Context::build(root, config, opened)
+    }
+
+    fn build(
+        root: PathBuf,
+        config: Config,
+        opened: Option<(PathBuf, Arc<Dir>)>,
+    ) -> Result<Context> {
         let index = clean_file(&config.index, "index")?;
         let orchestration = if config.orchestration.trim().is_empty() {
             None
@@ -130,8 +188,11 @@ impl Context {
             .iter()
             .map(|s| parse_code_point(s))
             .collect::<Result<Vec<char>>>()?;
-        let resolved_root = resolve(&root, false);
-        let resolved_state = resolve(&configured_state(&root, &config.state), true);
+        let (resolved_root, handle) = match opened {
+            Some((resolved, dir)) => (resolved, Some(dir)),
+            None => (resolve(&root, true), None),
+        };
+        let state = locate_state(&config.state, &resolved_root, handle.as_deref())?;
         let ctx = Context {
             root,
             config,
@@ -142,7 +203,8 @@ impl Context {
             archive,
             banned,
             resolved_root,
-            resolved_state,
+            handle,
+            state,
         };
         ctx.validate_state()?;
         Ok(ctx)
@@ -185,62 +247,75 @@ impl Context {
     }
 
     pub fn state_dir(&self) -> PathBuf {
-        self.resolved_state.clone()
+        match &self.state {
+            StateLocation::Inside(rel) => self.resolved_root.join(rel),
+            StateLocation::Outside(path) => path.clone(),
+        }
+    }
+
+    pub fn state_location(&self) -> &StateLocation {
+        &self.state
     }
 
     pub fn resolved_root(&self) -> &Path {
         &self.resolved_root
     }
 
-    fn validate_state(&self) -> Result<()> {
-        let state = &self.resolved_state;
-        let root = &self.resolved_root;
-        if root.starts_with(state) {
-            return Err(Error::Config(format!(
-                "state {} is or contains the context root",
-                self.config.state
-            )));
+    pub fn root_handle(&self) -> std::io::Result<Dir> {
+        match &self.handle {
+            Some(dir) => dir.try_clone(),
+            None => open_root_handle(&self.root).map(|(_, dir)| dir),
         }
+    }
+
+    fn validate_state(&self) -> Result<()> {
         let paths: Vec<&str> = self
             .scope_dirs()
             .into_iter()
             .chain(self.root_files())
             .collect();
-        if let Some(rel) = self.state_rel() {
-            for other in &paths {
-                if rel == *other || under(&rel, other) || under(other, &rel) {
+        match &self.state {
+            StateLocation::Inside(rel) => {
+                for other in &paths {
+                    if rel == other || under(rel, other) || under(other, rel) {
+                        return Err(Error::Config(format!(
+                            "state {} overlaps the context path {other}",
+                            self.config.state
+                        )));
+                    }
+                }
+            }
+            StateLocation::Outside(path) => {
+                if self.resolved_root.starts_with(path) {
                     return Err(Error::Config(format!(
-                        "state {} overlaps the context path {other}",
+                        "state {} is or contains the context root",
                         self.config.state
                     )));
                 }
             }
         }
-        let state_chain = existing_ids(state);
-        if let Some(state_id) = identity(state)
-            && existing_ids(root).contains(&state_id)
-        {
+        let root = &self.resolved_root;
+        let state = self.state_dir();
+        let state_lineage = lineage(&state, None);
+        let root_lineage = lineage(root, None);
+        let targets: Vec<(String, Lineage)> = paths
+            .iter()
+            .map(|p| (p.to_string(), lineage(&root.join(p), Some(root))))
+            .collect();
+        if let Some(problem) = overlap(&state_lineage, &root_lineage, &targets) {
             return Err(Error::Config(format!(
-                "state {} is or contains the context root",
+                "state {} {problem}",
                 self.config.state
             )));
-        }
-        for other in &paths {
-            if let Some(id) = identity(&root.join(other))
-                && state_chain.contains(&id)
-            {
-                return Err(Error::Config(format!(
-                    "state {} overlaps the context path {other}",
-                    self.config.state
-                )));
-            }
         }
         Ok(())
     }
 
     pub fn state_rel(&self) -> Option<String> {
-        let rel = self.resolved_state.strip_prefix(&self.resolved_root).ok()?;
-        Some(rel.to_string_lossy().replace('\\', "/"))
+        match &self.state {
+            StateLocation::Inside(rel) => Some(rel.clone()),
+            StateLocation::Outside(_) => None,
+        }
     }
 
     pub fn kind_of(&self, rel: &str) -> Option<Kind> {
@@ -394,20 +469,113 @@ pub fn parse_code_point(value: &str) -> Result<char> {
         })
 }
 
-fn configured_state(root: &Path, state: &str) -> PathBuf {
+type Id = (u64, u64);
+
+fn expand_state(state: &str) -> Option<PathBuf> {
     let state = state.trim();
     if let Some(rest) = state.strip_prefix("~/") {
-        return home_dir().join(rest);
+        return Some(home_dir().join(rest));
     }
     if state == "~" {
-        return home_dir();
+        return Some(home_dir());
     }
     let path = Path::new(state);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root.join(path)
+    path.is_absolute().then(|| path.to_path_buf())
+}
+
+fn locate_state(state: &str, root: &Path, handle: Option<&Dir>) -> Result<StateLocation> {
+    let Some(absolute) = expand_state(state) else {
+        let rel = clean_rel(state, "state")?;
+        return Ok(StateLocation::Inside(rel));
+    };
+    if absolute.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err(Error::Config(format!(
+            "state {state} must not contain '.' or '..'"
+        )));
     }
+    let parts: Vec<&std::ffi::OsStr> = absolute
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    let root_id = handle.and_then(|d| d.id().ok());
+    let mut prefix = PathBuf::from("/");
+    for (i, part) in parts.iter().enumerate() {
+        if prefix_is_root(&prefix, root, root_id) {
+            let rest: Vec<String> = parts[i..]
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            return Ok(StateLocation::Inside(rest.join("/")));
+        }
+        prefix.push(part);
+    }
+    if prefix_is_root(&prefix, root, root_id) {
+        return Err(Error::Config(format!(
+            "state {state} is or contains the context root"
+        )));
+    }
+    Ok(StateLocation::Outside(resolve(&absolute, true)))
+}
+
+fn prefix_is_root(prefix: &Path, root: &Path, root_id: Option<Id>) -> bool {
+    match root_id {
+        Some(id) => identity(prefix) == Some(id),
+        None => prefix == root,
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Lineage {
+    pub own: Option<Id>,
+    pub ancestors: Vec<Id>,
+}
+
+impl Lineage {
+    fn contains(&self, id: Id) -> bool {
+        self.own == Some(id) || self.ancestors.contains(&id)
+    }
+}
+
+fn lineage(path: &Path, stop: Option<&Path>) -> Lineage {
+    let mut ancestors = Vec::new();
+    for ancestor in path.ancestors().skip(1) {
+        if let Some(stop) = stop
+            && ancestor == stop
+        {
+            break;
+        }
+        if let Some(id) = identity(ancestor) {
+            ancestors.push(id);
+        }
+    }
+    Lineage {
+        own: identity(path),
+        ancestors,
+    }
+}
+
+pub fn overlap(state: &Lineage, root: &Lineage, targets: &[(String, Lineage)]) -> Option<String> {
+    if let Some(own) = state.own
+        && root.contains(own)
+    {
+        return Some("is or contains the context root".into());
+    }
+    for (name, target) in targets {
+        let state_under_target = target.own.is_some_and(|t| state.contains(t));
+        let target_under_state = state.own.is_some_and(|s| target.contains(s));
+        if state_under_target || target_under_state {
+            return Some(format!("overlaps the context path {name}"));
+        }
+    }
+    None
 }
 
 pub fn resolve(path: &Path, keep_last: bool) -> PathBuf {
@@ -453,10 +621,6 @@ pub fn resolve(path: &Path, keep_last: bool) -> PathBuf {
 fn identity(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
-}
-
-fn existing_ids(path: &Path) -> Vec<(u64, u64)> {
-    path.ancestors().filter_map(identity).collect()
 }
 
 fn lexical_path(path: &Path) -> PathBuf {
@@ -658,6 +822,124 @@ mod tests {
             resolve(&dir.path().join("link"), true),
             std::fs::canonicalize(dir.path()).unwrap().join("link")
         );
+    }
+
+    fn lin(own: Option<(u64, u64)>, ancestors: &[(u64, u64)]) -> Lineage {
+        Lineage {
+            own,
+            ancestors: ancestors.to_vec(),
+        }
+    }
+
+    #[test]
+    fn overlap_compares_identities_in_both_directions() {
+        let root = lin(Some((1, 1)), &[(1, 0)]);
+        let topics = ("Data/Topics".to_string(), lin(Some((1, 3)), &[(1, 2)]));
+        let alias_of_data = lin(Some((1, 2)), &[(1, 1), (1, 0)]);
+        assert_eq!(
+            overlap(&alias_of_data, &root, std::slice::from_ref(&topics)).as_deref(),
+            Some("overlaps the context path Data/Topics")
+        );
+        let under_topics = lin(Some((1, 9)), &[(1, 3), (1, 2), (1, 1), (1, 0)]);
+        assert!(overlap(&under_topics, &root, std::slice::from_ref(&topics)).is_some());
+        let missing_under_topics = lin(None, &[(1, 3), (1, 2), (1, 1), (1, 0)]);
+        assert!(overlap(&missing_under_topics, &root, std::slice::from_ref(&topics)).is_some());
+        let is_root = lin(Some((1, 1)), &[(1, 0)]);
+        assert_eq!(
+            overlap(&is_root, &root, std::slice::from_ref(&topics)).as_deref(),
+            Some("is or contains the context root")
+        );
+        let above_root = lin(Some((1, 0)), &[]);
+        assert!(overlap(&above_root, &root, std::slice::from_ref(&topics)).is_some());
+        let beside = lin(Some((1, 7)), &[(1, 1), (1, 0)]);
+        assert_eq!(overlap(&beside, &root, std::slice::from_ref(&topics)), None);
+        let elsewhere = lin(Some((2, 5)), &[(2, 1)]);
+        assert_eq!(overlap(&elsewhere, &root, &[topics]), None);
+    }
+
+    #[test]
+    fn a_case_alias_of_a_scope_ancestor_is_refused_on_case_insensitive_volumes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Probe"), "").unwrap();
+        if !dir.path().join("probe").exists() {
+            return;
+        }
+        std::fs::create_dir_all(dir.path().join("Data/Topics")).unwrap();
+        let config = Config {
+            topics: "Data/Topics".into(),
+            projects: "Data/Topics/projects".into(),
+            archive: "Data/Topics/archive".into(),
+            state: "data".into(),
+            ..Config::default()
+        };
+        assert!(Context::with_config(dir.path(), config).is_err());
+    }
+
+    #[test]
+    fn a_root_symlink_as_the_final_component_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link")).unwrap();
+        let err = Context::open(dir.path().join("link")).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert!(Context::with_config(dir.path().join("link"), Config::default()).is_err());
+        assert!(Context::open(dir.path().join("real")).is_ok());
+    }
+
+    #[test]
+    fn dot_dot_after_a_symlink_follows_the_kernel() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("real/inner")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("real/inner"), dir.path().join("link")).unwrap();
+        std::fs::write(dir.path().join("real/crgp.toml"), "index = \"KERNEL.md\"\n").unwrap();
+        std::fs::write(dir.path().join("crgp.toml"), "index = \"LEXICAL.md\"\n").unwrap();
+        let ctx = Context::open(dir.path().join("link/..")).unwrap();
+        assert_eq!(ctx.config.index, "KERNEL.md");
+        assert_eq!(
+            ctx.resolved_root(),
+            std::fs::canonicalize(dir.path().join("real")).unwrap()
+        );
+        std::fs::create_dir(dir.path().join("real/sub")).unwrap();
+        std::fs::write(
+            dir.path().join("real/sub/crgp.toml"),
+            "index = \"SUB.md\"\n",
+        )
+        .unwrap();
+        let ctx = Context::open(dir.path().join("link/../sub")).unwrap();
+        assert_eq!(ctx.config.index, "SUB.md");
+    }
+
+    #[test]
+    fn state_is_classified_from_the_configured_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let inside = |state: &str| {
+            let config = Config {
+                state: state.into(),
+                ..Config::default()
+            };
+            Context::with_config(root, config)
+                .unwrap()
+                .state_location()
+                .clone()
+        };
+        assert_eq!(
+            inside("cache/state"),
+            StateLocation::Inside("cache/state".into())
+        );
+        let absolute = root.join("cache/state").to_string_lossy().into_owned();
+        assert_eq!(
+            inside(&absolute),
+            StateLocation::Inside("cache/state".into())
+        );
+        let outside = tempfile::tempdir().unwrap();
+        let path = outside.path().join("state").to_string_lossy().into_owned();
+        assert!(matches!(inside(&path), StateLocation::Outside(_)));
+        let dotted = Config {
+            state: format!("{}/../x", root.display()),
+            ..Config::default()
+        };
+        assert!(Context::with_config(root, dotted).is_err());
     }
 
     #[test]
