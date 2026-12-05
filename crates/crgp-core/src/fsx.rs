@@ -6,8 +6,62 @@ use std::path::{Component, Path};
 
 use rustix::fs::{
     AtFlags, CWD, FileType, FlockOperation, Gid, Mode, OFlags, RawMode, RenameFlags, Uid, fchmod,
-    fchown, flock, fstat, fsync, mkdirat, openat, renameat, renameat_with, statat, unlinkat,
+    fchown, flistxattr, flistxattr_query, flock, fstat, fsync, mkdirat, openat, renameat,
+    renameat_with, statat, unlinkat,
 };
+use std::os::fd::AsFd;
+
+const IGNORED_XATTRS: &[&str] = &["security.selinux", "com.apple.provenance"];
+
+pub fn xattr_names<Fd: AsFd>(fd: Fd) -> io::Result<Vec<String>> {
+    let size = match flistxattr_query(&fd) {
+        Ok(n) => n,
+        Err(e) if e == rustix::io::Errno::NOTSUP || e == rustix::io::Errno::OPNOTSUPP => {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    let mut buf = vec![0u8; size.saturating_add(256)];
+    let n = flistxattr(&fd, &mut buf[..])?;
+    Ok(buf[..n]
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect())
+}
+
+#[cfg(target_os = "macos")]
+fn has_acl<Fd: AsFd>(fd: Fd) -> bool {
+    rustix::fs::fgetxattr_query(&fd, "com.apple.system.Security").is_ok_and(|n| n > 0)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn has_acl<Fd: AsFd>(fd: Fd) -> bool {
+    xattr_names(&fd).is_ok_and(|names| names.iter().any(|n| n == "system.posix_acl_access"))
+}
+
+fn security_problem<Fd: AsFd>(fd: Fd, special: bool) -> io::Result<Option<String>> {
+    if special {
+        return Ok(Some("has a setuid, setgid or sticky bit".into()));
+    }
+    if has_acl(&fd) {
+        return Ok(Some("has an access control list".into()));
+    }
+    let names: Vec<String> = xattr_names(&fd)?
+        .into_iter()
+        .filter(|n| !IGNORED_XATTRS.contains(&n.as_str()))
+        .collect();
+    if !names.is_empty() {
+        return Ok(Some(format!(
+            "has extended attributes ({})",
+            names.join(", ")
+        )));
+    }
+    Ok(None)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Perms {
@@ -131,6 +185,30 @@ fn check_name(name: &str) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+pub fn finish_perms(file: &File, perms: Perms) -> io::Result<()> {
+    let st = fstat(file)?;
+    if st.st_uid != perms.uid || st.st_gid != perms.gid {
+        fchown(
+            file,
+            Some(Uid::from_raw(perms.uid)),
+            Some(Gid::from_raw(perms.gid)),
+        )
+        .map_err(|e| {
+            io::Error::other(format!(
+                "could not restore the original owner and group: {e}"
+            ))
+        })?;
+    }
+    fchmod(file, Mode::from_raw_mode(perms.mode))?;
+    let st = fstat(file)?;
+    if st.st_mode & 0o7777 != perms.mode || st.st_uid != perms.uid || st.st_gid != perms.gid {
+        return Err(io::Error::other(
+            "the staged file does not carry the original owner, group and mode",
+        ));
+    }
+    file.sync_all()
 }
 
 pub fn stage_name() -> String {
@@ -372,26 +450,74 @@ impl Dir {
         self.write_new_with(name, bytes, None)
     }
 
-    pub fn write_new_with(&self, name: &str, bytes: &[u8], perms: Option<Perms>) -> io::Result<()> {
+    pub fn metadata_problem(&self, name: &str) -> io::Result<Option<String>> {
         check_name(name)?;
-        let initial = if perms.is_some() {
-            Mode::RUSR | Mode::WUSR
-        } else {
-            file_mode()
-        };
+        if self.kind(name)? != Some(EntryKind::File) {
+            return Ok(None);
+        }
+        let fd = openat(
+            &self.fd,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?;
+        let st = fstat(&fd)?;
+        security_problem(&fd, st.st_mode & 0o7000 != 0)
+    }
+
+    pub fn inherited_acl_problem(&self) -> io::Result<Option<String>> {
+        let names = xattr_names(&self.fd)?;
+        let default_acl = names.iter().any(|n| n == "system.posix_acl_default");
+        if default_acl || (cfg!(target_os = "macos") && has_acl(&self.fd)) {
+            return Ok(Some(
+                "its folder carries an access control list that a new file would inherit".into(),
+            ));
+        }
+        Ok(None)
+    }
+
+    pub fn create_private(&self, name: &str, bytes: &[u8]) -> io::Result<File> {
+        check_name(name)?;
         let fd = openat(
             &self.fd,
             name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            initial,
+            Mode::RUSR | Mode::WUSR,
         )?;
-        if let Some(p) = perms {
-            let _ = fchown(&fd, Some(Uid::from_raw(p.uid)), Some(Gid::from_raw(p.gid)));
-            fchmod(&fd, Mode::from_raw_mode(p.mode))?;
-        }
         let mut file = File::from(fd);
-        file.write_all(bytes)?;
-        file.sync_all()
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        if let Err(e) = written {
+            drop(file);
+            let _ = unlinkat(&self.fd, name, AtFlags::empty());
+            return Err(e);
+        }
+        Ok(file)
+    }
+
+    pub fn discard_new(&self, name: &str) {
+        let _ = unlinkat(&self.fd, name, AtFlags::empty());
+    }
+
+    pub fn write_new_with(&self, name: &str, bytes: &[u8], perms: Option<Perms>) -> io::Result<()> {
+        let Some(p) = perms else {
+            check_name(name)?;
+            let fd = openat(
+                &self.fd,
+                name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                file_mode(),
+            )?;
+            let mut file = File::from(fd);
+            file.write_all(bytes)?;
+            return file.sync_all();
+        };
+        let file = self.create_private(name, bytes)?;
+        if let Err(e) = finish_perms(&file, p) {
+            drop(file);
+            self.discard_new(name);
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn stage(&self, bytes: &[u8]) -> io::Result<String> {
@@ -691,6 +817,75 @@ mod tests {
         });
         dir.write_atomic_with("a.md", b"z", wide).unwrap();
         assert_eq!(dir.perms("a.md").unwrap().unwrap().mode_octal(), "640");
+    }
+
+    #[test]
+    fn an_ownership_change_that_fails_leaves_no_file() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_root(root.path()).unwrap();
+        dir.write_new("probe.md", b"x").unwrap();
+        let mine = dir.perms("probe.md").unwrap().unwrap();
+        if mine.uid == 0 {
+            return;
+        }
+        let foreign = Perms {
+            uid: 0,
+            gid: 0,
+            ..mine
+        };
+        let err = dir
+            .write_new_with("staged.md", b"y", Some(foreign))
+            .unwrap_err();
+        assert!(err.to_string().contains("owner"), "{err}");
+        assert_eq!(dir.kind("staged.md").unwrap(), None);
+    }
+
+    #[test]
+    fn special_bits_and_extended_attributes_are_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_root(root.path()).unwrap();
+        dir.write_new("plain.md", b"x").unwrap();
+        assert_eq!(dir.metadata_problem("plain.md").unwrap(), None);
+        for (name, mode) in [
+            ("setuid.md", 0o4644),
+            ("setgid.md", 0o2644),
+            ("sticky.md", 0o1644),
+        ] {
+            dir.write_new(name, b"x").unwrap();
+            std::fs::set_permissions(
+                root.path().join(name),
+                std::fs::Permissions::from_mode(mode),
+            )
+            .unwrap();
+            let actual = std::fs::metadata(root.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            if actual & 0o7000 == 0 {
+                continue;
+            }
+            assert!(
+                dir.metadata_problem(name)
+                    .unwrap()
+                    .unwrap()
+                    .contains("setuid"),
+                "{name}"
+            );
+        }
+        dir.write_new("tagged.md", b"x").unwrap();
+        let file = std::fs::File::open(root.path().join("tagged.md")).unwrap();
+        if rustix::fs::fsetxattr(
+            &file,
+            "user.crgp-test",
+            b"1",
+            rustix::fs::XattrFlags::empty(),
+        )
+        .is_ok()
+        {
+            let problem = dir.metadata_problem("tagged.md").unwrap().unwrap();
+            assert!(problem.contains("extended attributes"), "{problem}");
+        }
     }
 
     #[test]
