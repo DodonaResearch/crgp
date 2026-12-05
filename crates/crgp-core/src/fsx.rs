@@ -762,19 +762,54 @@ impl Dir {
 
     pub fn lock(&self, name: &str) -> io::Result<Lock> {
         check_name(name)?;
-        if self.kind(name)? == Some(EntryKind::Symlink) {
-            return Err(symlink_error(name));
+        let fd = self.open_lock_file(name)?;
+        let st = fstat(&fd)?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(io::Error::other(format!("{name} is not a regular file")));
         }
-        let fd = openat(
-            &self.fd,
-            name,
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )?;
         flock(&fd, FlockOperation::LockExclusive)?;
         Ok(Lock { _fd: fd })
     }
+
+    fn open_lock_file(&self, name: &str) -> io::Result<OwnedFd> {
+        let existing = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut last = io::Error::from(io::ErrorKind::NotFound);
+        for attempt in 0..LOCK_ATTEMPTS {
+            match openat(&self.fd, name, existing, Mode::empty()) {
+                Ok(fd) => return Ok(fd),
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(rustix::io::Errno::LOOP) => return Err(symlink_error(name)),
+                Err(e) => return Err(e.into()),
+            }
+            match openat(
+                &self.fd,
+                name,
+                existing | OFlags::CREATE | OFlags::EXCL,
+                Mode::RUSR | Mode::WUSR,
+            ) {
+                Ok(fd) => {
+                    self.sync()?;
+                    return Ok(fd);
+                }
+                Err(e) if e == rustix::io::Errno::EXIST || e == rustix::io::Errno::NOENT => {
+                    last = e.into();
+                    if attempt > 8 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(io::Error::new(
+            last.kind(),
+            format!("could not open the lock file {name} after {LOCK_ATTEMPTS} attempts: {last}"),
+        ))
+    }
 }
+
+const LOCK_ATTEMPTS: usize = 200;
 
 #[derive(Debug)]
 pub struct Lock {
@@ -1025,6 +1060,39 @@ mod tests {
             let problem = dir.metadata_problem("tagged.md").unwrap().unwrap();
             assert!(problem.contains("extended attributes"), "{problem}");
         }
+    }
+
+    #[test]
+    fn many_threads_create_and_take_the_lock_without_spurious_failures() {
+        for _ in 0..20 {
+            let root = tempfile::tempdir().unwrap();
+            let base = Dir::open_root(root.path()).unwrap();
+            let handles: Vec<_> = (0..32)
+                .map(|_| {
+                    let base = base.try_clone().unwrap();
+                    std::thread::spawn(move || {
+                        let state = base.create_dir("state", private_dir_mode())?;
+                        let lock = state.lock("lock")?;
+                        drop(lock);
+                        io::Result::Ok(())
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_symlinked_lock_file_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("target"), "").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("target"), root.path().join("lock"))
+            .unwrap();
+        let dir = Dir::open_root(root.path()).unwrap();
+        assert!(dir.lock("lock").is_err());
     }
 
     #[test]
