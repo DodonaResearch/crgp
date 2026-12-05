@@ -9,8 +9,8 @@ is one binary with two faces: a command line for people, and an MCP server for a
 
 ## Documentation
 
-Full documentation will live at DOCS_SITE_URL. Until then, this README and the
-specification are the reference.
+Fuller documentation will live in this repository's `docs/` folder, starting at
+`docs/README.md`. Until then, this README and the specification are the reference.
 
 | Path | What it is |
 |---|---|
@@ -85,7 +85,7 @@ folder upwards that holds `crgp.toml`, then the current folder.
 | `crgp route TASK [--limit N] [--json]` | Rank the topic files for a task, with their load in tokens, and warn when the index plus those files exceeds the budget |
 | `crgp propose --from DIR [--summary TEXT] [--json]` | Diff a working copy against the context and write a proposal |
 | `crgp review [list]` | List proposals and their states |
-| `crgp review show ID` | Print a proposal's summary, flags and patch |
+| `crgp review show ID` | Print a proposal's files, flags, quoted summary and patch, with the flags repeated at the end |
 | `crgp review apply ID` | Apply a proposal (command line only, for the steward) |
 | `crgp review reject ID` | Reject a proposal (command line only, for the steward) |
 | `crgp review sweep` | Supersede stalled proposals whose patch no longer applies (command line only, for the steward) |
@@ -103,7 +103,8 @@ Errors (exit 1):
   or a file over `max_file_bytes` anywhere in the context;
 * more files in the topics, projects and archive folders than `max_files` (a context over
   `max_context_bytes` is refused outright rather than checked);
-* missing or malformed frontmatter, a missing or unknown key, or a `kind` that does not
+* missing or malformed frontmatter (only a line feed ends a frontmatter line, and a
+  carriage return before it is an error), a missing or unknown key, or a `kind` that does not
   match the file's folder;
 * a `last_verified` that is not `YYYY-MM-DD` or lies in the future;
 * a topic file with no row in the index's routing table;
@@ -112,7 +113,8 @@ Errors (exit 1):
 * a broken relative link;
 * a banned character (see `banned_chars` below);
 * a line that looks like a secret value;
-* an unresolved distribution conflict copy.
+* an archive record that links only to itself;
+* an unresolved distribution conflict copy, in the scope folders or in the context root.
 
 Warnings: the index over its line limit, a task load over the token budget, and a topic
 or project file verified longer ago than the freshness window.
@@ -151,8 +153,24 @@ is the index plus every file it names.
    further decision is taken until it is cleared. `crgp review reject ID` marks a
    proposal `rejected` under the same lock.
 4. A proposal still waiting after the stall period whose patch no longer applies is
-   marked `superseded` by `crgp review sweep`, which also runs whenever `crgp review` or
-   `crgp propose` runs (the MCP server never does). A proposal that cannot be read is reported and left as it is.
+   marked `superseded` by `crgp review sweep`, which also runs at the start of every
+   other steward review command except `crgp review recover`. `crgp propose` and the MCP
+   server never run it, so a proposer cannot retire other proposals. A proposal record
+   that cannot be read is reported by `crgp review list` and skipped by the others; it is
+   left as it is.
+
+#### Reviewing a proposal safely
+
+Everything a proposal supplies is treated as untrusted when it is shown to the steward.
+Every human-readable command line output that carries context or proposal text (the
+`--json` outputs are JSON for programs) escapes control
+characters and invisible Unicode format characters (including bidirectional controls,
+zero-width characters, the tag block and line separators) as `\u{...}`. `crgp review
+show` prints a fixed header naming the proposal, the files it touches, its flags, the
+proposer's summary as an indented quote (each line prefixed with `  > `, cut at 4,000
+characters), the patch, and then the flags again. A proposal is flagged when its added
+lines, or its decoded frontmatter values, contain such characters, and a path containing
+them, or a line break, is refused outright.
 
 #### File metadata
 
@@ -282,6 +300,7 @@ max_search_results = 200
 max_route_results = 20
 mcp_concurrency = 2
 max_response_bytes = 8388608
+max_files_per_proposal = 1000
 
 [text]
 banned_chars = []
@@ -308,7 +327,8 @@ banned_chars = []
   whatever name it is reached by.
 * `max_file_bytes` caps every context file `crgp` reads or proposes; `max_amendment_bytes` caps
   the total size of one proposal; `max_files` caps how many files a context may hold;
-  `max_waiting_proposals` caps how many proposals may wait at once. A proposal's
+  `max_waiting_proposals` caps how many proposals may wait at once;
+  `max_files_per_proposal` caps how many files one proposal may name. A proposal's
   summary may be at most 512 KiB, and `crgp` refuses a proposal before publishing it if
   any of its files would exceed what a reviewer's command can read.
 * `max_context_bytes` caps the total bytes read into one snapshot of the context, which
@@ -337,7 +357,11 @@ banned_chars = []
   paths, `..` and symbolic links. `search`, `route`, `check`, `audit`, resource listing
   and `propose_amendment` read the context through one scoped snapshot; `read_file` and
   resource reads open a single file through the same guarded opener. None of them follows
-  a symbolic link or reads the state folder.
+  a symbolic link or reads the state folder as part of the context; `audit`,
+  `list_proposals` and `propose_amendment` do read proposal records in the state folder.
+  `list_proposals` returns each summary's first line, cut at 200 characters, and at most 20
+  file names per proposal. Errors given to an agent use context-relative paths, and the
+  proposing host's name is not returned.
 * **Prompts:** `amend` (how to record a new fact as an amendment) and `prune` (find stale
   or duplicated text in the files you opened).
 
@@ -348,13 +372,16 @@ many are outstanding it stops reading new requests until a response has been wri
 stdout, so a client that reads slowly holds back its own requests and neither requests
 nor responses queue up without limit. A request keeps its place until its handler has
 finished and its response has been written or, if the client cancelled it, discarded; a
-request cancelled while waiting for a work permit stops waiting at once. A response
+request cancelled while waiting for a work permit stops waiting as soon as the transport
+reads the cancellation, which it does only when it has a free slot. A response
 larger than `max_response_bytes` (8 MiB by default) is replaced by an error. A request
 whose id matches one that is still outstanding is refused with a JSON-RPC error, and the
-first request keeps its place. Heavy tool work, including diff generation, runs off the
-async executor while holding its permit, and a diff whose line counts multiply to more
-than 4,000,000 is written as a single hunk that replaces the whole file, so no proposal
-can keep the diff running for long. The residual is small and fixed: rmcp still creates
+first request keeps its place. The work of `search`, `route`, `check`, `audit` and
+`propose_amendment` runs off the async executor while holding its permit. A proposal
+naming more than `max_files_per_proposal` files (1,000 by default) is refused before any
+other work, and a diff whose line counts multiply to more than 4,000,000 is written as a
+single hunk that replaces the whole file, so no proposal can keep the diff running for
+long. The residual is small and fixed: rmcp still creates
 one task per admitted request.
 
 There is no tool to apply or reject a proposal. `propose_amendment` writes a proposal and
