@@ -1274,3 +1274,223 @@ fn hard_linked_files_are_never_read_or_written() {
         "secret"
     );
 }
+
+fn running_as_root() -> bool {
+    std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false)
+}
+
+fn with_state(ctx: &Context, state: &Path) -> Context {
+    with_limits(ctx, |c| c.state = state.to_string_lossy().into_owned())
+}
+
+#[test]
+fn a_symlinked_parent_above_the_state_folder_is_accepted() {
+    let (_dir, ctx) = scaffolded();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::create_dir(elsewhere.path().join("real")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path().join("real"), elsewhere.path().join("link"))
+        .unwrap();
+    let above = with_state(&ctx, &elsewhere.path().join("link/state"));
+    let made = propose_edit(&above, "ORCHESTRATE.md", "Rule.", |t| {
+        format!("{t}\nRule.\n")
+    });
+    let id = made.proposal.id;
+    assert!(
+        elsewhere
+            .path()
+            .join("real/state/proposals")
+            .join(&id)
+            .join(format!("{id}.json"))
+            .is_file()
+    );
+    amend::apply(&above, &id, &now()).unwrap();
+
+    std::fs::create_dir(elsewhere.path().join("target")).unwrap();
+    std::os::unix::fs::symlink(
+        elsewhere.path().join("target"),
+        elsewhere.path().join("real/at"),
+    )
+    .unwrap();
+    let at = with_state(&ctx, &elsewhere.path().join("link/at"));
+    let err = amend::propose_replacements(
+        &at,
+        &[("OPERATIONS.md".into(), "# I\n".into())],
+        None,
+        &now(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("symbolic link"), "{err}");
+    assert_eq!(
+        std::fs::read_dir(elsewhere.path().join("target"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn recovery_syncs_an_applied_record_before_clearing_the_journal() {
+    let (_dir, ctx) = scaffolded();
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Rule.", |t| format!("{t}\nRule.\n"));
+    let id = made.proposal.id.clone();
+    let err = amend::apply_with_hook(&ctx, &id, &now(), &mut |point| {
+        if matches!(point, Point::BeforeRecordSync { .. }) {
+            return Err(std::io::Error::other("simulated fsync failure"));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("simulated fsync failure"), "{err}");
+    assert_eq!(Store::new(&ctx).load(&id).unwrap().status, Status::Applied);
+    assert_eq!(journal_files(&ctx).len(), 1);
+    let mut synced = 0;
+    let err = amend::recover_with_hook(&ctx, &now(), &mut |point| {
+        if matches!(point, Point::BeforeRecordSync { .. }) {
+            synced += 1;
+            return Err(std::io::Error::other("simulated fsync failure"));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("simulated fsync failure"), "{err}");
+    assert_eq!(synced, 1);
+    assert_eq!(journal_files(&ctx).len(), 1);
+    assert!(!Store::new(&ctx).archive_dir().join(&id).exists());
+    let done = amend::recover(&ctx, &now()).unwrap();
+    assert_eq!(done.finished, vec![id.clone()]);
+    assert!(journal_files(&ctx).is_empty());
+    assert!(
+        Store::new(&ctx)
+            .archive_dir()
+            .join(&id)
+            .join(format!("{id}.json"))
+            .is_file()
+    );
+}
+
+#[test]
+fn an_interrupted_identity_publication_is_retried_cleanly() {
+    let (_dir, ctx) = scaffolded();
+    let root = crgp_core::snapshot::open_root(&ctx).unwrap();
+    let state = amend::State::open_in(&ctx, &root, true).unwrap().unwrap();
+    let err = amend::bind_with_hook(&ctx, &root, &state, &mut |point| {
+        if point == Point::BeforeIdentityPublish {
+            return Err(std::io::Error::other("simulated interruption"));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("simulated interruption"), "{err}");
+    let names: Vec<String> = std::fs::read_dir(ctx.state_dir())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!names.iter().any(|n| n == "context.json"), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n.starts_with(".crgp-stage")),
+        "{names:?}"
+    );
+
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = amend::bind_with_hook(&ctx, &root, &state, &mut |point| {
+            if point == Point::BeforeIdentityPublish {
+                panic!("simulated crash");
+            }
+            Ok(())
+        });
+    }));
+    assert!(crashed.is_err());
+    assert!(!ctx.state_dir().join("context.json").exists());
+    propose_edit(&ctx, "ORCHESTRATE.md", "Rule.", |t| format!("{t}\nRule.\n"));
+    let identity: amend::Identity = serde_json::from_str(
+        &std::fs::read_to_string(ctx.state_dir().join("context.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(identity.id.len(), 24);
+}
+
+#[test]
+fn an_unreadable_identity_is_never_overwritten() {
+    let (_dir, ctx) = scaffolded();
+    std::fs::create_dir_all(ctx.state_dir()).unwrap();
+    std::fs::write(ctx.state_dir().join("context.json"), "").unwrap();
+    let err = amend::propose_replacements(
+        &ctx,
+        &[("ORCHESTRATE.md".into(), "# C\n".into())],
+        None,
+        &now(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("safe to delete that file"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.state_dir().join("context.json")).unwrap(),
+        ""
+    );
+
+    std::fs::remove_file(ctx.state_dir().join("context.json")).unwrap();
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Rule.", |t| format!("{t}\nRule.\n"));
+    std::fs::write(ctx.state_dir().join("context.json"), "{\"id\":").unwrap();
+    let err = amend::reject(&ctx, &made.proposal.id, &now()).unwrap_err();
+    assert!(err.to_string().contains("restore the file"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(ctx.state_dir().join("context.json")).unwrap(),
+        "{\"id\":"
+    );
+}
+
+#[test]
+fn a_prepared_journal_whose_cleanup_fails_stays_retryable() {
+    if running_as_root() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, ctx) = scaffolded();
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Rule.", |t| format!("{t}\nRule.\n"));
+    let id = made.proposal.id.clone();
+    let locked = ctx.root.join("ops/locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join(".crgp-stage-abc"), "staged").unwrap();
+    let identity = identity_of(&ctx);
+    let journal = amend::Journal {
+        proposal: id.clone(),
+        context: identity.id,
+        root_dev: identity.root_dev,
+        root_ino: identity.root_ino,
+        phase: amend::Phase::Prepared,
+        backup: None,
+        changes: vec![amend::JournalChange {
+            path: "ops/locked/new.md".into(),
+            existed_before: false,
+            exists_after: true,
+            base_sha256: None,
+            after_sha256: Some(amend::sha256("new\n")),
+            staged: Some(".crgp-stage-abc".into()),
+        }],
+    };
+    std::fs::create_dir_all(journal_dir(&ctx)).unwrap();
+    std::fs::write(
+        journal_dir(&ctx).join(format!("{id}.json")),
+        serde_json::to_string(&journal).unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let recovered = amend::recover(&ctx, &now());
+    let gated = amend::reject(&ctx, &id, &now());
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(recovered.is_err());
+    assert!(gated.is_err());
+    assert_eq!(journal_files(&ctx).len(), 1);
+    assert!(locked.join(".crgp-stage-abc").exists());
+    let done = amend::recover(&ctx, &now()).unwrap();
+    assert_eq!(done.discarded, vec![id.clone()]);
+    assert!(!locked.join(".crgp-stage-abc").exists());
+    assert!(journal_files(&ctx).is_empty());
+}
