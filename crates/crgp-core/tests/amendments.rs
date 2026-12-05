@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crgp_core::amend::{self, Status, Store};
+use crgp_core::amend::{self, Point, Status, Store};
 use crgp_core::check::check;
 use crgp_core::model::read_context_file;
 use crgp_core::{Config, Context, Error, scaffold};
@@ -292,8 +292,8 @@ fn a_failure_on_the_second_file_restores_the_first() {
     assert_eq!(made.proposal.files.len(), 2);
     let orchestrate = std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap();
     let deployment = std::fs::read_to_string(ctx.root.join("ops/deployment.md")).unwrap();
-    let err = amend::apply_with_hook(&ctx, &made.proposal.id, &now(), &mut |i, _| {
-        if i == 1 {
+    let err = amend::apply_with_hook(&ctx, &made.proposal.id, &now(), &mut |point| {
+        if matches!(point, Point::BeforeCommit { index: 1, .. }) {
             Err(std::io::Error::other("simulated disk failure"))
         } else {
             Ok(())
@@ -681,4 +681,373 @@ fn reads_reject_traversal_and_symlinks() {
     assert!(read_context_file(&ctx, "ops/leak.md").is_err());
     assert!(read_context_file(&ctx, "ops/inside.md").is_err());
     assert!(read_context_file(&ctx, "ops/linked/secret.md").is_err());
+}
+
+fn two_file_proposal(ctx: &Context) -> (amend::Proposed, String, String) {
+    let work = working_copy(ctx);
+    edit(work.path(), "ORCHESTRATE.md", |t| {
+        format!("{t}\nFirst change.\n")
+    });
+    edit(
+        work.path(),
+        "ops/deployment.md",
+        add_after("## Releasing", "Second change."),
+    );
+    let made = amend::propose_from_dir(ctx, work.path(), Some("Two files."), &now()).unwrap();
+    let a = std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap();
+    let b = std::fs::read_to_string(ctx.root.join("ops/deployment.md")).unwrap();
+    (made, a, b)
+}
+
+fn journal_dir(ctx: &Context) -> std::path::PathBuf {
+    ctx.state_dir().join("journal")
+}
+
+fn journal_files(ctx: &Context) -> Vec<String> {
+    std::fs::read_dir(journal_dir(ctx))
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_failed_sync_after_a_rename_is_still_rolled_back() {
+    let (_dir, ctx) = scaffolded();
+    let (made, a, b) = two_file_proposal(&ctx);
+    let err = amend::apply_with_hook(&ctx, &made.proposal.id, &now(), &mut |point| {
+        if matches!(point, Point::BeforeSync { index: 0, .. }) {
+            Err(std::io::Error::other("simulated fsync failure"))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Refused(ref m) if m.contains("rolled back")),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        a
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ops/deployment.md")).unwrap(),
+        b
+    );
+    assert!(journal_files(&ctx).is_empty());
+    assert_eq!(
+        Store::new(&ctx).load(&made.proposal.id).unwrap().status,
+        Status::Proposed
+    );
+}
+
+#[test]
+fn a_failure_after_the_first_mutation_is_rolled_back() {
+    let (_dir, ctx) = scaffolded();
+    let (made, a, b) = two_file_proposal(&ctx);
+    let err = amend::apply_with_hook(&ctx, &made.proposal.id, &now(), &mut |point| {
+        if matches!(point, Point::BeforeSync { index: 1, .. }) {
+            Err(std::io::Error::other("simulated failure"))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Refused(ref m) if m.contains("rolled back")),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        a
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ops/deployment.md")).unwrap(),
+        b
+    );
+}
+
+#[test]
+fn an_archive_failure_after_commit_is_finished_by_the_next_command() {
+    let (_dir, ctx) = scaffolded();
+    let (made, _, _) = two_file_proposal(&ctx);
+    let id = made.proposal.id.clone();
+    let err = amend::apply_with_hook(&ctx, &id, &now(), &mut |point| {
+        if point == Point::BeforeArchive {
+            Err(std::io::Error::other("simulated archive failure"))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("was applied"), "{err}");
+    assert!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md"))
+            .unwrap()
+            .contains("First change.")
+    );
+    let journal = std::fs::read_to_string(journal_dir(&ctx).join(format!("{id}.json"))).unwrap();
+    assert!(journal.contains("\"committed\""), "{journal}");
+    assert!(!Store::new(&ctx).archive_dir().join(&id).exists());
+    amend::sweep(&ctx, &now()).unwrap();
+    assert!(journal_files(&ctx).is_empty());
+    assert!(
+        Store::new(&ctx)
+            .archive_dir()
+            .join(&id)
+            .join(format!("{id}.json"))
+            .is_file()
+    );
+    assert_eq!(Store::new(&ctx).load(&id).unwrap().status, Status::Applied);
+}
+
+#[test]
+fn a_partial_apply_blocks_decisions_until_recovered() {
+    let (_dir, ctx) = scaffolded();
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Rule.", |t| format!("{t}\nRule.\n"));
+    let other = propose_edit(&ctx, "OPERATIONS.md", "Other.", |t| {
+        format!("{t}\nOther.\n")
+    });
+    let id = made.proposal.id.clone();
+    let original = std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap();
+    let backup = ctx.state_dir().join("backups").join("manual");
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::write(backup.join("ORCHESTRATE.md"), &original).unwrap();
+    std::fs::write(ctx.root.join("ORCHESTRATE.md"), "# Half written\n").unwrap();
+    std::fs::create_dir_all(journal_dir(&ctx)).unwrap();
+    let journal = amend::Journal {
+        proposal: id.clone(),
+        phase: amend::Phase::Committing,
+        backup: Some("manual".into()),
+        changes: vec![amend::JournalChange {
+            path: "ORCHESTRATE.md".into(),
+            existed_before: true,
+            exists_after: true,
+            staged: None,
+        }],
+    };
+    std::fs::write(
+        journal_dir(&ctx).join(format!("{id}.json")),
+        serde_json::to_string(&journal).unwrap(),
+    )
+    .unwrap();
+    for result in [
+        amend::reject(&ctx, &other.proposal.id, &now()).map(|_| ()),
+        amend::sweep(&ctx, &now()).map(|_| ()),
+        amend::apply(&ctx, &other.proposal.id, &now()).map(|_| ()),
+    ] {
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("interrupted apply"), "{err}");
+    }
+    let done = amend::recover(&ctx, &now()).unwrap();
+    assert_eq!(done.restored, vec![id.clone()]);
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        original
+    );
+    assert!(journal_files(&ctx).is_empty());
+    amend::reject(&ctx, &other.proposal.id, &now()).unwrap();
+}
+
+#[test]
+fn an_external_edit_before_commit_is_never_overwritten() {
+    let (_dir, ctx) = scaffolded();
+    let (made, a, _) = two_file_proposal(&ctx);
+    let root = ctx.root.clone();
+    let err = amend::apply_with_hook(&ctx, &made.proposal.id, &now(), &mut |point| {
+        if matches!(point, Point::BeforeCommit { index: 1, .. }) {
+            std::fs::write(root.join("ops/deployment.md"), "external edit\n")?;
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("changed by another writer"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ops/deployment.md")).unwrap(),
+        "external edit\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        a
+    );
+}
+
+#[test]
+fn an_external_create_before_commit_is_never_overwritten() {
+    let (_dir, ctx) = scaffolded();
+    let work = working_copy(&ctx);
+    let topic = std::fs::read_to_string(ctx.root.join("ops/deployment.md"))
+        .unwrap()
+        .replace("Deployment", "DNS");
+    edit(work.path(), "ops/dns.md", |_| topic);
+    edit(work.path(), "OPERATIONS.md", |t| {
+        t.replace(
+            "| One project in depth |",
+            "| Domains and DNS | ops/dns.md |\n| One project in depth |",
+        )
+    });
+    let made = amend::propose_from_dir(&ctx, work.path(), None, &now()).unwrap();
+    let index = std::fs::read_to_string(ctx.root.join("OPERATIONS.md")).unwrap();
+    let root = ctx.root.clone();
+    let err = amend::apply_with_hook(&ctx, &made.proposal.id, &now(), &mut |point| {
+        if let Point::BeforeCommit {
+            path: "ops/dns.md", ..
+        } = point
+        {
+            std::fs::write(root.join("ops/dns.md"), "theirs\n")?;
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("created by another writer"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ops/dns.md")).unwrap(),
+        "theirs\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("OPERATIONS.md")).unwrap(),
+        index
+    );
+}
+
+#[test]
+fn a_parent_moved_before_commit_is_detected() {
+    let (_dir, ctx) = scaffolded();
+    let made = propose_edit(&ctx, "ops/projects/README.md", "More.", |t| {
+        format!("{t}\nMore.\n")
+    });
+    let root = ctx.root.clone();
+    let err = amend::apply_with_hook(&ctx, &made.proposal.id, &now(), &mut |point| {
+        if matches!(point, Point::BeforeCommit { .. }) {
+            std::fs::rename(root.join("ops/projects"), root.join("ops/moved"))?;
+            std::fs::create_dir(root.join("ops/projects"))?;
+            std::fs::copy(
+                root.join("ops/moved/README.md"),
+                root.join("ops/projects/README.md"),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("moved or replaced"), "{err}");
+    for rel in ["ops/moved/README.md", "ops/projects/README.md"] {
+        assert!(
+            !std::fs::read_to_string(ctx.root.join(rel))
+                .unwrap()
+                .contains("More."),
+            "{rel}"
+        );
+    }
+}
+
+#[test]
+fn escaped_text_cannot_jam_the_queue() {
+    let (_dir, ctx) = scaffolded();
+    let summary = "\u{1}".repeat(300_000);
+    let err = amend::propose_replacements(
+        &ctx,
+        &[("ORCHESTRATE.md".into(), "# Changed\n".into())],
+        Some(&summary),
+        &now(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("json file would be"), "{err}");
+    let quotes = "\"".repeat(600_000);
+    let err = amend::propose_replacements(
+        &ctx,
+        &[("ORCHESTRATE.md".into(), "# Changed\n".into())],
+        Some(&quotes),
+        &now(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("summary is"), "{err}");
+    assert!(Store::new(&ctx).list().unwrap().is_empty());
+    assert!(
+        !ctx.state_dir().join("proposals").exists()
+            || std::fs::read_dir(ctx.state_dir().join("proposals"))
+                .unwrap()
+                .count()
+                == 0
+    );
+    propose_edit(&ctx, "ORCHESTRATE.md", "Still works.", |t| {
+        format!("{t}\nOk.\n")
+    });
+}
+
+#[test]
+fn an_unreadable_live_base_never_supersedes() {
+    let is_root = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false);
+    if is_root {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, ctx) = scaffolded();
+    let p = propose_edit(
+        &ctx,
+        "ops/deployment.md",
+        "Note.",
+        add_after("## Releasing", "Note."),
+    )
+    .proposal;
+    backdate(&ctx, &p.id, 4);
+    let file = ctx.root.join("ops/deployment.md");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let sweep = amend::sweep(&ctx, &now());
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let sweep = sweep.unwrap();
+    assert!(sweep.superseded.is_empty());
+    assert_eq!(sweep.skipped.len(), 1, "{:?}", sweep.skipped);
+    assert_eq!(
+        Store::new(&ctx).load(&p.id).unwrap().status,
+        Status::Proposed
+    );
+}
+
+#[test]
+fn hard_linked_files_are_never_read_or_written() {
+    let (dir, ctx) = scaffolded();
+    let outside = tempfile::tempdir_in(dir.path().parent().unwrap()).unwrap();
+    std::fs::write(outside.path().join("secret.md"), "secret").unwrap();
+    if std::fs::hard_link(
+        outside.path().join("secret.md"),
+        dir.path().join("ops/linked.md"),
+    )
+    .is_err()
+    {
+        return;
+    }
+    let err = read_context_file(&ctx, "ops/linked.md").unwrap_err();
+    assert!(err.to_string().contains("hard link"), "{err}");
+    let report = check(&ctx, today()).unwrap();
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("ops/linked.md: has more than one hard link"))
+    );
+    let err = amend::propose_replacements(
+        &ctx,
+        &[("ops/linked.md".into(), "x\n".into())],
+        None,
+        &now(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("hard link"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("secret.md")).unwrap(),
+        "secret"
+    );
 }

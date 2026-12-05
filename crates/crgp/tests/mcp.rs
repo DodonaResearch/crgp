@@ -36,6 +36,9 @@ async fn serve_exposes_read_and_propose_but_never_apply() {
     std::fs::write(outside.path().join("leak.md"), leak).unwrap();
     std::os::unix::fs::symlink(outside.path().join("leak.md"), root.join("ops/leak.md")).unwrap();
     std::os::unix::fs::symlink(outside.path(), root.join("ops/linked")).unwrap();
+    std::fs::write(outside.path().join("hard.md"), leak).unwrap();
+    let hard_linked =
+        std::fs::hard_link(outside.path().join("hard.md"), root.join("ops/hard.md")).is_ok();
     let transport = TokioChildProcess::new(
         tokio::process::Command::new(env!("CARGO_BIN_EXE_crgp")).configure(|cmd| {
             cmd.arg("--root")
@@ -134,7 +137,11 @@ async fn serve_exposes_read_and_propose_but_never_apply() {
         );
         assert!(!body.to_string().contains("Leaked"), "{tool}: {body}");
     }
-    for path in ["ops/leak.md", "ops/linked/leak.md"] {
+    let mut refused = vec!["ops/leak.md", "ops/linked/leak.md"];
+    if hard_linked {
+        refused.push("ops/hard.md");
+    }
+    for path in refused {
         let out = client
             .call_tool(
                 CallToolRequestParams::new("read_file").with_arguments(args(json!({"path": path}))),
@@ -206,9 +213,9 @@ async fn serve_exposes_read_and_propose_but_never_apply() {
     assert_eq!(topic.meta.as_ref().unwrap().0["kind"], json!("topic"));
     assert!(resources.iter().any(|r| r.uri.ends_with("OPERATIONS.md")));
     assert!(
-        resources
-            .iter()
-            .all(|r| !r.uri.contains("leak") && !r.uri.contains("linked")),
+        resources.iter().all(|r| !r.uri.contains("leak")
+            && !r.uri.contains("linked")
+            && !r.uri.contains("hard")),
         "{resources:?}"
     );
     let leaked = client
