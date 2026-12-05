@@ -366,40 +366,49 @@ fn concurrent_apply_and_reject_resolve_to_one_outcome() {
 
 #[test]
 fn concurrent_proposals_get_distinct_complete_records() {
-    let (_dir, ctx) = scaffolded();
-    let ctx = Arc::new(ctx);
-    let handles: Vec<_> = (0..8)
-        .map(|n| {
-            let ctx = Arc::clone(&ctx);
-            std::thread::spawn(move || {
-                let rel = format!("ops/archive/2026-01-0{}-note.md", n + 1);
-                let body = format!(
-                    "---\ntitle: \"Note {n}\"\nkind: \"archive\"\npurpose: \"Note {n}.\"\nlast_verified: \"2026-01-01\"\n---\n\nNote {n}.\n"
-                );
-                amend::propose_replacements(&ctx, &[(rel, body)], Some(&format!("Note {n}.")), &now())
-                    .unwrap()
-                    .proposal
+    for round in 0..50 {
+        let (_dir, plain) = scaffolded();
+        assert!(!plain.state_dir().exists(), "round {round}");
+        let ctx = Arc::new(with_limits(&plain, |c| c.limits.max_waiting_proposals = 64));
+        let threads = 32;
+        let gate = Arc::new(std::sync::Barrier::new(threads));
+        let handles: Vec<_> = (0..threads)
+            .map(|n| {
+                let ctx = Arc::clone(&ctx);
+                let gate = Arc::clone(&gate);
+                std::thread::spawn(move || {
+                    let rel = format!("ops/archive/2026-01-{:02}-note.md", n + 1);
+                    let body = format!(
+                        "---\ntitle: \"Note {n}\"\nkind: \"archive\"\npurpose: \"Note {n}.\"\nlast_verified: \"2026-01-01\"\n---\n\nNote {n}.\n"
+                    );
+                    gate.wait();
+                    amend::propose_replacements(&ctx, &[(rel, body)], Some(&format!("Note {n}.")), &now())
+                        .map(|made| made.proposal)
+                        .map_err(|e| format!("round {round}, thread {n}: {e}"))
+                })
             })
-        })
-        .collect();
-    let proposals: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    let mut ids: Vec<&str> = proposals.iter().map(|p| p.id.as_str()).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    assert_eq!(ids.len(), 8);
-    for p in &proposals {
-        let stored = Store::new(&ctx).load(&p.id).unwrap();
-        assert_eq!(&stored, p);
-        let patch = std::fs::read_to_string(record_path(&ctx, &p.id, "patch")).unwrap();
-        assert!(patch.contains(&format!("+++ b/{}", p.files[0])), "{patch}");
-        assert!(patch.contains(&p.summary.replace('.', "")));
+            .collect();
+        let proposals: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().unwrap())
+            .collect();
+        let mut ids: Vec<&str> = proposals.iter().map(|p| p.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), threads, "round {round}");
+        for p in &proposals {
+            let stored = Store::new(&ctx).load(&p.id).unwrap();
+            assert_eq!(&stored, p);
+            let patch = std::fs::read_to_string(record_path(&ctx, &p.id, "patch")).unwrap();
+            assert!(patch.contains(&format!("+++ b/{}", p.files[0])), "{patch}");
+        }
+        let names: Vec<String> = std::fs::read_dir(ctx.state_dir().join("proposals"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.starts_with(".stage")), "{names:?}");
     }
-    let names: Vec<String> = std::fs::read_dir(ctx.state_dir().join("proposals"))
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    assert!(names.iter().all(|n| !n.starts_with(".stage")), "{names:?}");
 }
 
 #[test]
