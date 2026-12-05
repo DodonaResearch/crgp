@@ -1,4 +1,7 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use anyhow::Result;
 use crgp_core::amend::{self, Store};
@@ -29,8 +32,27 @@ pub const RESOURCE_PREFIX: &str = "crgp://context/";
 #[derive(Clone)]
 pub struct CrgpServer {
     ctx: Arc<Context>,
+    gate: Arc<Semaphore>,
+    stats: Arc<Stats>,
     tool_router: ToolRouter<Self>,
     prompt_router: PromptRouter<Self>,
+}
+
+#[derive(Debug, Default)]
+pub struct Stats {
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+pub struct Admitted {
+    _permit: OwnedSemaphorePermit,
+    stats: Arc<Stats>,
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        self.stats.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -144,9 +166,30 @@ fn tool_error(message: impl Into<String>) -> Result<CallToolResult, ErrorData> {
 
 #[tool_router]
 impl CrgpServer {
+    pub async fn admit(&self) -> Admitted {
+        let permit = Arc::clone(&self.gate)
+            .acquire_owned()
+            .await
+            .expect("the request gate is never closed");
+        let now = self.stats.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.stats.peak.fetch_max(now, Ordering::SeqCst);
+        Admitted {
+            _permit: permit,
+            stats: Arc::clone(&self.stats),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn peak_in_flight(&self) -> usize {
+        self.stats.peak.load(Ordering::SeqCst)
+    }
+
     pub fn new(ctx: Context) -> Self {
+        let permits = ctx.config.limits.mcp_concurrency.max(1);
         CrgpServer {
             ctx: Arc::new(ctx),
+            gate: Arc::new(Semaphore::new(permits)),
+            stats: Arc::new(Stats::default()),
             tool_router: Self::tool_router(),
             prompt_router: Self::prompt_router(),
         }
@@ -160,6 +203,7 @@ impl CrgpServer {
         &self,
         Parameters(args): Parameters<SearchArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        let _admitted = self.admit().await;
         let scopes = Scopes {
             topics: args.topics,
             projects: args.projects,
@@ -179,6 +223,7 @@ impl CrgpServer {
         &self,
         Parameters(args): Parameters<RouteArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        let _admitted = self.admit().await;
         match route(&self.ctx, &args.task, args.limit.unwrap_or(3)) {
             Ok(plan) => json_result(&plan),
             Err(e) => tool_error(e.to_string()),
@@ -193,6 +238,7 @@ impl CrgpServer {
         &self,
         Parameters(args): Parameters<ReadFileArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        let _admitted = self.admit().await;
         match model::read_context_file(&self.ctx, &args.path) {
             Ok(text) => Ok(CallToolResult::success(vec![ContentBlock::text(text)])),
             Err(e) => tool_error(e.to_string()),
@@ -207,6 +253,7 @@ impl CrgpServer {
         &self,
         Parameters(args): Parameters<CheckArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        let _admitted = self.admit().await;
         match check(&self.ctx, crgp_core::check::today()) {
             Ok(report) => {
                 let report = if args.strict { report.strict() } else { report };
@@ -221,6 +268,8 @@ impl CrgpServer {
         description = "Report the context's measures (index size, task load, freshness, amendment flow) against its limits, with a status for each."
     )]
     async fn audit(&self) -> Result<CallToolResult, ErrorData> {
+        let _admitted = self.admit().await;
+        let _admitted = self.admit().await;
         match audit::audit(&self.ctx, &jiff::ZonedDateTime::now()) {
             Ok(report) => json_result(&report),
             Err(e) => tool_error(e.to_string()),
@@ -235,6 +284,7 @@ impl CrgpServer {
         &self,
         Parameters(args): Parameters<ProposeArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        let _admitted = self.admit().await;
         if args.files.is_empty() {
             return tool_error("give at least one file");
         }
@@ -266,6 +316,7 @@ impl CrgpServer {
         &self,
         Parameters(args): Parameters<ListProposalsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
+        let _admitted = self.admit().await;
         let all = match Store::new(&self.ctx).list() {
             Ok(all) => all,
             Err(e) => return tool_error(e.to_string()),
@@ -411,6 +462,7 @@ impl ServerHandler for CrgpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
+        let _admitted = self.admit().await;
         let files =
             context_files(&self.ctx).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         Ok(ListResourcesResult::with_all_items(
@@ -423,6 +475,7 @@ impl ServerHandler for CrgpServer {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
+        let _admitted = self.admit().await;
         let rel = request
             .uri
             .strip_prefix(RESOURCE_PREFIX)
@@ -440,4 +493,75 @@ pub async fn serve(ctx: Context) -> Result<()> {
     let service = CrgpServer::new(ctx).serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server(dir: &std::path::Path, concurrency: usize) -> CrgpServer {
+        crgp_core::scaffold::init(dir, false, crgp_core::check::today()).unwrap();
+        let mut config = crgp_core::Config::load(dir).unwrap();
+        config.limits.mcp_concurrency = concurrency;
+        CrgpServer::new(Context::with_config(dir, config).unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_calls_are_admitted_two_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(server(dir.path(), 2));
+        let mut tasks = Vec::new();
+        for n in 0..32 {
+            let server = Arc::clone(&server);
+            tasks.push(tokio::spawn(async move {
+                if n % 2 == 0 {
+                    let _admitted = server.admit().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    true
+                } else {
+                    let args = SearchArgs {
+                        text: "rollback".into(),
+                        topics: false,
+                        projects: false,
+                        archive: false,
+                    };
+                    server.search(Parameters(args)).await.is_ok()
+                }
+            }));
+        }
+        for task in tasks {
+            assert!(task.await.unwrap());
+        }
+        assert!(server.peak_in_flight() >= 1);
+        assert!(server.peak_in_flight() <= 2, "{}", server.peak_in_flight());
+    }
+
+    #[tokio::test]
+    async fn an_over_budget_context_is_refused_with_a_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        crgp_core::scaffold::init(dir.path(), false, crgp_core::check::today()).unwrap();
+        let mut config = crgp_core::Config::load(dir.path()).unwrap();
+        config.limits.max_context_bytes = 16;
+        let server = CrgpServer::new(Context::with_config(dir.path(), config).unwrap());
+        let args = SearchArgs {
+            text: "rollback".into(),
+            topics: false,
+            projects: false,
+            archive: false,
+        };
+        let result = server.search(Parameters(args)).await.unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let text: String = result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect();
+        assert!(text.contains("max_context_bytes"), "{text}");
+        let long = RouteArgs {
+            task: "x".repeat(2000),
+            limit: None,
+        };
+        let result = server.route(Parameters(long)).await.unwrap();
+        assert_eq!(result.is_error, Some(true));
+    }
 }

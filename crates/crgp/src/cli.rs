@@ -254,15 +254,21 @@ fn run_check(ctx: &Context, json: bool, strict: bool) -> Result<ExitCode> {
 }
 
 fn run_search(ctx: &Context, text: &str, scopes: Scopes, json: bool) -> Result<ExitCode> {
-    let hits = search(ctx, text, scopes)?;
+    let result = search(ctx, text, scopes)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&hits)?);
+        println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
-        for hit in hits {
+        for hit in result.hits {
             match hit.heading {
                 Some(h) => println!("{}\t{h}", hit.path),
                 None => println!("{}", hit.path),
             }
+        }
+        if result.truncated {
+            eprintln!(
+                "crgp: results truncated at {} (limits.max_search_results)",
+                ctx.config.limits.max_search_results
+            );
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -357,6 +363,12 @@ fn run_route(ctx: &Context, task: &str, limit: usize, json: bool) -> Result<Exit
         thousands(plan.total_tokens),
         thousands(plan.budget)
     );
+    if plan.truncated {
+        println!(
+            "note     more files matched; showing {} (limits.max_route_results caps --limit)",
+            plan.matches.len()
+        );
+    }
     if plan.over_budget {
         println!(
             "warning  loading the index and every file shown exceeds the task load budget; open only what the task needs"
