@@ -1,0 +1,454 @@
+use std::sync::Arc;
+
+use anyhow::Result;
+use crgp_core::amend::{self, Store};
+use crgp_core::check::check;
+use crgp_core::config::Context;
+use crgp_core::model::context_files;
+use crgp_core::paths::resolve_existing;
+use crgp_core::route::route;
+use crgp_core::search::{Scopes, search};
+use crgp_core::{audit, model};
+use rmcp::handler::server::router::prompt::PromptRouter;
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{
+    CallToolResult, ContentBlock, Implementation, ListResourcesResult, MetaObject,
+    PaginatedRequestParams, PromptMessage, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, Resource, ResourceContents, Role, ServerCapabilities, ServerConfig,
+};
+use rmcp::service::RequestContext;
+use rmcp::{
+    ErrorData, RoleServer, ServerHandler, ServiceExt, prompt, prompt_handler, prompt_router, tool,
+    tool_handler, tool_router,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+pub const RESOURCE_PREFIX: &str = "crgp://context/";
+
+#[derive(Clone)]
+pub struct CrgpServer {
+    ctx: Arc<Context>,
+    tool_router: ToolRouter<Self>,
+    prompt_router: PromptRouter<Self>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SearchArgs {
+    #[schemars(
+        description = "Case-insensitive text matched against titles, purposes, routes, repos and headings"
+    )]
+    pub text: String,
+    #[serde(default)]
+    #[schemars(description = "Search topic files (the default scope is topics and projects)")]
+    pub topics: bool,
+    #[serde(default)]
+    #[schemars(description = "Search project files")]
+    pub projects: bool,
+    #[serde(default)]
+    #[schemars(description = "Search dated archive records")]
+    pub archive: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RouteArgs {
+    #[schemars(description = "The task, in plain words")]
+    pub task: String,
+    #[serde(default)]
+    #[schemars(description = "How many files to return (default 3)")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReadFileArgs {
+    #[schemars(
+        description = "Path of a context file relative to the context root, for example ops/deployment.md"
+    )]
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CheckArgs {
+    #[serde(default)]
+    #[schemars(description = "Treat warnings as errors")]
+    pub strict: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FileReplacement {
+    #[schemars(
+        description = "Context file path relative to the root; an existing file is replaced in full, a new path creates a file"
+    )]
+    pub path: String,
+    #[schemars(description = "The complete new content of the file")]
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProposeArgs {
+    #[schemars(description = "Full-file replacements or new files")]
+    pub files: Vec<FileReplacement>,
+    #[schemars(description = "Plain-language summary of the change, naming every removal")]
+    pub summary: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListProposalsArgs {
+    #[serde(default)]
+    #[schemars(
+        description = "Only list proposals in this state: proposed, applied, rejected or superseded"
+    )]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AmendArgs {
+    #[serde(default)]
+    #[schemars(description = "The new fact or decision to record")]
+    pub fact: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PruneArgs {
+    #[serde(default)]
+    #[schemars(
+        description = "Comma-separated context files to review; defaults to the files you opened for your task"
+    )]
+    pub files: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ProposalView {
+    id: String,
+    status: &'static str,
+    date: String,
+    decided: Option<String>,
+    summary: String,
+    files: Vec<String>,
+    added_lines: u64,
+    removed_lines: u64,
+    flags: Vec<String>,
+}
+
+fn json_result<T: Serialize>(value: &T) -> Result<CallToolResult, ErrorData> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+}
+
+fn tool_error(message: impl Into<String>) -> Result<CallToolResult, ErrorData> {
+    Ok(CallToolResult::error(vec![ContentBlock::text(
+        message.into(),
+    )]))
+}
+
+#[tool_router]
+impl CrgpServer {
+    pub fn new(ctx: Context) -> Self {
+        CrgpServer {
+            ctx: Arc::new(ctx),
+            tool_router: Self::tool_router(),
+            prompt_router: Self::prompt_router(),
+        }
+    }
+
+    #[tool(
+        name = "search",
+        description = "Find context files for a task without loading them. Matches a case-insensitive substring against each file's title, purpose, routes, repos and headings. Returns paths, with the matching heading when the match was a heading."
+    )]
+    async fn search(
+        &self,
+        Parameters(args): Parameters<SearchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let scopes = Scopes {
+            topics: args.topics,
+            projects: args.projects,
+            archive: args.archive,
+        };
+        match search(&self.ctx, &args.text, scopes) {
+            Ok(hits) => json_result(&hits),
+            Err(e) => tool_error(e.to_string()),
+        }
+    }
+
+    #[tool(
+        name = "route",
+        description = "Rank the topic and project files by how well a task's words match their routes, titles and purposes. Returns the top matches with their estimated load in tokens and whether the index plus those files exceeds the task load budget."
+    )]
+    async fn route(
+        &self,
+        Parameters(args): Parameters<RouteArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        match route(&self.ctx, &args.task, args.limit.unwrap_or(3)) {
+            Ok(plan) => json_result(&plan),
+            Err(e) => tool_error(e.to_string()),
+        }
+    }
+
+    #[tool(
+        name = "read_file",
+        description = "Read one context file: the index, the orchestration file, or a file under the topics, projects or archive folders. Takes a path relative to the context root; absolute paths, '..' and symbolic links leaving the root are refused."
+    )]
+    async fn read_file(
+        &self,
+        Parameters(args): Parameters<ReadFileArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let path = match resolve_existing(&self.ctx, &args.path) {
+            Ok(p) => p,
+            Err(e) => return tool_error(e.to_string()),
+        };
+        match model::read_lossy(&path) {
+            Ok(text) => Ok(CallToolResult::success(vec![ContentBlock::text(text)])),
+            Err(e) => tool_error(e.to_string()),
+        }
+    }
+
+    #[tool(
+        name = "check",
+        description = "Validate the context: naming, frontmatter, routing rows, project listings, archive links, broken links, banned characters and likely secret values. Returns errors, warnings, measures and limits."
+    )]
+    async fn check(
+        &self,
+        Parameters(args): Parameters<CheckArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        match check(&self.ctx, crgp_core::check::today()) {
+            Ok(report) => {
+                let report = if args.strict { report.strict() } else { report };
+                json_result(&report)
+            }
+            Err(e) => tool_error(e.to_string()),
+        }
+    }
+
+    #[tool(
+        name = "audit",
+        description = "Report the context's measures (index size, task load, freshness, amendment flow) against its limits, with a status for each."
+    )]
+    async fn audit(&self) -> Result<CallToolResult, ErrorData> {
+        match audit::audit(&self.ctx, &jiff::ZonedDateTime::now()) {
+            Ok(report) => json_result(&report),
+            Err(e) => tool_error(e.to_string()),
+        }
+    }
+
+    #[tool(
+        name = "propose_amendment",
+        description = "Propose a change to the context as full-file replacements or new files, with a plain-language summary. Writes a proposal (a unified patch, a JSON record and a Markdown summary) for a steward to review. It never applies the change: only a steward can apply or reject a proposal, from the command line."
+    )]
+    async fn propose_amendment(
+        &self,
+        Parameters(args): Parameters<ProposeArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if args.files.is_empty() {
+            return tool_error("give at least one file");
+        }
+        let replacements: Vec<(String, String)> = args
+            .files
+            .into_iter()
+            .map(|f| (f.path, f.content))
+            .collect();
+        let desired = match amend::with_replacements(&self.ctx, &replacements) {
+            Ok(d) => d,
+            Err(e) => return tool_error(e.to_string()),
+        };
+        match amend::propose(
+            &self.ctx,
+            &desired,
+            Some(&args.summary),
+            &jiff::ZonedDateTime::now(),
+        ) {
+            Ok(made) => json_result(&serde_json::json!({
+                "proposal": made.proposal,
+                "check_errors": made.check.errors,
+                "next_step": format!("A steward reviews it with: crgp review show {}", made.proposal.id),
+            })),
+            Err(e) => tool_error(e.to_string()),
+        }
+    }
+
+    #[tool(
+        name = "list_proposals",
+        description = "List the amendment proposals and their states (proposed, applied, rejected, superseded). Read only."
+    )]
+    async fn list_proposals(
+        &self,
+        Parameters(args): Parameters<ListProposalsArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let all = match Store::new(&self.ctx).list() {
+            Ok(all) => all,
+            Err(e) => return tool_error(e.to_string()),
+        };
+        let wanted = args
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let views: Vec<ProposalView> = all
+            .into_iter()
+            .filter(|p| wanted.is_none_or(|w| p.status.as_str() == w))
+            .map(|p| ProposalView {
+                status: p.status.as_str(),
+                flags: p.flags().to_vec(),
+                id: p.id,
+                date: p.date,
+                decided: p.decided,
+                summary: p.summary,
+                files: p.files,
+                added_lines: p.added_lines,
+                removed_lines: p.removed_lines,
+            })
+            .collect();
+        json_result(&views)
+    }
+}
+
+#[prompt_router]
+impl CrgpServer {
+    #[prompt(
+        name = "amend",
+        description = "How to record a new fact or decision in the context as an amendment"
+    )]
+    async fn amend(&self, Parameters(args): Parameters<AmendArgs>) -> Vec<PromptMessage> {
+        let fact = args
+            .fact
+            .filter(|f| !f.trim().is_empty())
+            .map(|f| format!("The fact to record: {f}\n\n"))
+            .unwrap_or_default();
+        vec![PromptMessage::new_text(
+            Role::User,
+            amend_text(&self.ctx, &fact),
+        )]
+    }
+
+    #[prompt(
+        name = "prune",
+        description = "Find stale or duplicated text in the context files you opened, and propose its removal"
+    )]
+    async fn prune(&self, Parameters(args): Parameters<PruneArgs>) -> Vec<PromptMessage> {
+        let files = args
+            .files
+            .filter(|f| !f.trim().is_empty())
+            .map(|f| format!("Review these files: {f}.\n\n"))
+            .unwrap_or_default();
+        vec![PromptMessage::new_text(
+            Role::User,
+            prune_text(&self.ctx, &files),
+        )]
+    }
+}
+
+fn amend_text(ctx: &Context, fact: &str) -> String {
+    format!(
+        "{fact}Record this in the context as an amendment.\n\n\
+1. Read the routing index ({index}) with read_file, or call route with a short description of the fact, to find the one topic file that should hold it. Every fact has exactly one home.\n\
+2. Read that file with read_file. Make the smallest precise edit in the right section; do not rewrite or reorder unrelated text.\n\
+3. Prune as you add: remove or shorten anything in the same file that the new fact makes stale, superseded or duplicated, and move finished dated records to {archive}/.\n\
+4. Never write a secret value. Record only where a secret is kept.\n\
+5. Change last_verified in the frontmatter only if you checked the whole file against reality.\n\
+6. A genuinely new topic needs a new file under {topics}/ with full frontmatter (title, kind, purpose, routes, last_verified) and a row in the routing table of {index}. A new project file under {projects}/ must be listed in {index} by name in backticks.\n\
+7. Call propose_amendment with the complete new content of every file you changed and a plain-language summary that names every removal.\n\
+8. Stop there. A steward reviews and applies the proposal from the command line; you cannot apply it.",
+        index = ctx.index(),
+        topics = ctx.topics_dir(),
+        projects = ctx.projects_dir(),
+        archive = ctx.archive_dir(),
+    )
+}
+
+fn prune_text(ctx: &Context, files: &str) -> String {
+    format!(
+        "{files}Look for text to remove in the context files you opened for this task.\n\n\
+* Stale: facts the estate no longer matches, such as retired services, old versions, finished migrations or past dates presented as plans.\n\
+* Duplicated: a fact stated in more than one file. Keep it in the file the routing index ({index}) names for that topic and replace the other copies with a one-line pointer.\n\
+* Dated records: run logs, audits and one-off results that are no longer standing facts belong in {archive}/, linked in one line from the topic file.\n\
+* Narrative: session history where a distilled rule or fact would do.\n\n\
+Only remove what the evidence shows is stale or duplicated; if you are unsure, leave it and mention it in your summary. Then call propose_amendment with the complete new content of each changed file and a summary that names every removal. A steward decides whether it is applied.",
+        index = ctx.index(),
+        archive = ctx.archive_dir(),
+    )
+}
+
+fn resource_for(file: &model::ContextFile) -> Resource {
+    let mut meta = serde_json::Map::new();
+    meta.insert("kind".into(), file.kind.as_str().into());
+    meta.insert("path".into(), file.path.clone().into());
+    meta.insert("tokens".into(), file.tokens.into());
+    if let Some(p) = &file.purpose {
+        meta.insert("purpose".into(), p.clone().into());
+    }
+    if let Some(lv) = &file.last_verified {
+        meta.insert("last_verified".into(), lv.clone().into());
+    }
+    if !file.routes.is_empty() {
+        meta.insert("routes".into(), file.routes.clone().into());
+    }
+    let mut resource = Resource::new(format!("{RESOURCE_PREFIX}{}", file.path), file.path.clone())
+        .with_mime_type("text/markdown")
+        .with_meta(MetaObject(meta));
+    if let Some(t) = &file.title {
+        resource = resource.with_title(t.clone());
+    }
+    let description = match (&file.purpose, file.kind.as_str()) {
+        (Some(p), kind) => format!("{p} ({kind})"),
+        (None, kind) => format!("The context's {kind} file"),
+    };
+    resource.with_description(description)
+}
+
+#[tool_handler(router = self.tool_router)]
+#[prompt_handler(router = self.prompt_router)]
+impl ServerHandler for CrgpServer {
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_prompts()
+                .enable_resources()
+                .build(),
+        );
+        info.server_info = Implementation::new("crgp", env!("CARGO_PKG_VERSION"));
+        info.instructions = Some(format!(
+            "This server gives read access to a CRGP context and lets you propose changes to it. Start with the routing index ({index}) or the route tool, then read only the files your task needs. Record new facts with propose_amendment; a steward applies or rejects proposals from the command line, so no tool here can change the context directly.",
+            index = self.ctx.index()
+        ));
+        info
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        let files =
+            context_files(&self.ctx).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(ListResourcesResult::with_all_items(
+            files.iter().map(resource_for).collect(),
+        ))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        let rel = request
+            .uri
+            .strip_prefix(RESOURCE_PREFIX)
+            .ok_or_else(|| ErrorData::resource_not_found("not a crgp context resource", None))?;
+        let path = resolve_existing(&self.ctx, rel)
+            .map_err(|e| ErrorData::resource_not_found(e.to_string(), None))?;
+        let text =
+            model::read_lossy(&path).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(ReadResourceResult::new(vec![
+            ResourceContents::text(text, request.uri.clone()).with_mime_type("text/markdown"),
+        ])
+        .into())
+    }
+}
+
+pub async fn serve(ctx: Context) -> Result<()> {
+    let service = CrgpServer::new(ctx).serve(rmcp::transport::stdio()).await?;
+    service.waiting().await?;
+    Ok(())
+}
