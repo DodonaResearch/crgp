@@ -1,0 +1,15 @@
+index = "OPERATIONS.md"
+orchestration = "ORCHESTRATE.md"
+topics = "ops"
+projects = "ops/projects"
+archive = "ops/archive"
+state = ".crgp"
+
+[limits]
+index_lines = 150
+task_load_tokens = 8000
+freshness_days = 90
+stall_days = 3
+
+[text]
+banned_chars = ["U+2013", "U+2014"]
