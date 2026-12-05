@@ -14,7 +14,7 @@ use crate::error::{Error, Result};
 use crate::fsx::{self, Dir, EntryKind, Lock, ReadError};
 use crate::patch::{FileChange, apply_patch, changes_between, count_lines, make_patch};
 use crate::paths::{case_collision, scoped_rel};
-use crate::snapshot::{Snapshot, open_root};
+use crate::snapshot::{Lookup, Snapshot, open_root};
 use crate::text::code_point;
 
 static ID: LazyLock<Regex> =
@@ -107,9 +107,13 @@ pub struct State {
 
 impl State {
     pub fn open(ctx: &Context, create: bool) -> Result<Option<State>> {
+        State::open_in(ctx, &open_root(ctx)?, create)
+    }
+
+    pub fn open_in(ctx: &Context, root: &Dir, create: bool) -> Result<Option<State>> {
         let path = ctx.state_dir();
         let opened = match ctx.state_rel().filter(|r| !r.is_empty()) {
-            Some(rel) => open_root(ctx)?.sub_path(&rel, create),
+            Some(rel) => root.sub_path(&rel, create),
             None => Dir::open_absolute(&path, create),
         };
         match opened {
@@ -147,18 +151,6 @@ impl State {
 
     pub fn proposals_dir(&self) -> PathBuf {
         self.path.join("proposals")
-    }
-
-    fn journal_entries(&self) -> Result<Vec<String>> {
-        match self.sub("journal", false)? {
-            Some(dir) => Ok(dir
-                .entries()
-                .map_err(|e| io_err(&self.path.join("journal"), e))?
-                .into_iter()
-                .map(|e| e.name)
-                .collect()),
-            None => Ok(Vec::new()),
-        }
     }
 }
 
@@ -525,7 +517,36 @@ fn publish(
         Some(s) => s.to_string(),
         None => default_summary(&changes),
     };
-    let state = State::open(ctx, true)?.ok_or_else(|| Error::Proposal("no state folder".into()))?;
+    if summary.len() as u64 > SUMMARY_LIMIT {
+        return Err(Error::Refused(format!(
+            "the summary is {} bytes, over the {SUMMARY_LIMIT} byte limit",
+            summary.len()
+        )));
+    }
+    let mut proposal = Proposal {
+        id: "00000000-0000".into(),
+        date: timestamp(now),
+        host: gethostname::gethostname().to_string_lossy().into_owned(),
+        status: Status::Proposed,
+        decided: None,
+        summary,
+        files: changes.iter().map(|c| c.path.clone()).collect(),
+        patch: "00000000-0000.patch".into(),
+        covers_until: 0.0,
+        added_lines: counts.added,
+        removed_lines: counts.removed,
+        notes: None,
+        drift: None,
+        flags: Some(flags),
+    };
+    let mut worst = proposal.clone();
+    if let Some(f) = worst.flags.as_mut() {
+        f.push(WAITING_FLAG.into());
+    }
+    worst.decided = Some(timestamp(now));
+    check_artefacts(ctx, &artefacts(&worst, &report, &patch, &bases)?)?;
+    let state = State::open_in(ctx, root, true)?
+        .ok_or_else(|| Error::Proposal("no state folder".into()))?;
     let _lock = state.lock()?;
     let existing = list_from(&state)?;
     let waiting = existing
@@ -538,41 +559,18 @@ fn publish(
             ctx.config.limits.max_waiting_proposals
         )));
     }
-    if waiting > 0 {
-        flags.push("another proposal is already waiting for review".into());
+    if waiting > 0
+        && let Some(f) = proposal.flags.as_mut()
+    {
+        f.push(WAITING_FLAG.into());
     }
-    let mut proposal = Proposal {
-        id: String::new(),
-        date: timestamp(now),
-        host: gethostname::gethostname().to_string_lossy().into_owned(),
-        status: Status::Proposed,
-        decided: None,
-        summary,
-        files: changes.iter().map(|c| c.path.clone()).collect(),
-        patch: String::new(),
-        covers_until: 0.0,
-        added_lines: counts.added,
-        removed_lines: counts.removed,
-        notes: None,
-        drift: None,
-        flags: Some(flags),
-    };
     let proposals = state
         .sub("proposals", true)?
         .ok_or_else(|| Error::Proposal("proposals folder missing".into()))?;
     let id = reserve_id(&proposals, &state, now)?;
     proposal.id = id.clone();
     proposal.patch = format!("{id}.patch");
-    let mut record = serde_json::to_string_pretty(&proposal)?;
-    record.push('\n');
-    let mut bases_text = serde_json::to_string_pretty(&bases)?;
-    bases_text.push('\n');
-    let files = [
-        (format!("{id}.patch"), patch.clone()),
-        (format!("{id}.md"), summary_markdown(&proposal, &report)),
-        (format!("{id}.bases.json"), bases_text),
-        (format!("{id}.json"), record),
-    ];
+    let files = artefacts(&proposal, &report, &patch, &bases)?;
     if let Err(e) = stage_and_publish(&proposals, &id, &files) {
         let _ = proposals.remove_tree(&id);
         return Err(io_err(&state.proposals_dir(), e));
@@ -582,6 +580,47 @@ fn publish(
         check: report,
         patch,
     })
+}
+
+const WAITING_FLAG: &str = "another proposal is already waiting for review";
+const SUMMARY_LIMIT: u64 = RECORD_LIMIT / 2;
+
+fn artefacts(
+    proposal: &Proposal,
+    report: &Report,
+    patch: &str,
+    bases: &BTreeMap<String, Option<String>>,
+) -> Result<[(String, String); 4]> {
+    let id = &proposal.id;
+    let mut record = serde_json::to_string_pretty(proposal)?;
+    record.push('\n');
+    let mut bases_text = serde_json::to_string_pretty(bases)?;
+    bases_text.push('\n');
+    Ok([
+        (format!("{id}.patch"), patch.to_string()),
+        (format!("{id}.md"), summary_markdown(proposal, report)),
+        (format!("{id}.bases.json"), bases_text),
+        (format!("{id}.json"), record),
+    ])
+}
+
+fn check_artefacts(ctx: &Context, files: &[(String, String); 4]) -> Result<()> {
+    let limits = [
+        patch_limit(ctx),
+        patch_limit(ctx),
+        RECORD_LIMIT,
+        RECORD_LIMIT,
+    ];
+    for ((name, text), limit) in files.iter().zip(limits) {
+        if text.len() as u64 > limit {
+            let what = name.split_once('.').map(|(_, ext)| ext).unwrap_or(name);
+            return Err(Error::Refused(format!(
+                "the proposal's {what} file would be {} bytes, over the {limit} byte limit a reviewer can read",
+                text.len()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn reserve_id(proposals: &Dir, state: &State, now: &Zoned) -> Result<String> {
@@ -728,14 +767,19 @@ fn evaluate(
     let bases = read_bases(state, &proposal.id)?;
     for (path, hash) in &bases {
         scoped_rel(ctx, path)?;
-        match (hash, snap.text(path)) {
-            (None, None) if !snap.contains(path) && fsx::kind_rel(root, path).is_none() => {}
+        match (hash, snap.lookup(path)) {
+            (_, Lookup::Unreadable(problem)) => {
+                return Err(Error::Proposal(format!(
+                    "{path} cannot be read ({problem}), so the proposal cannot be evaluated"
+                )));
+            }
+            (None, Lookup::Missing) if fsx::kind_rel(root, path).is_none() => {}
             (None, _) => {
                 return Err(Error::Conflict(format!(
                     "{path} now exists, but the proposal creates it"
                 )));
             }
-            (Some(h), Some(text)) if &sha256(text) == h => {}
+            (Some(h), Lookup::Text(text)) if &sha256(text) == h => {}
             (Some(_), _) => {
                 return Err(Error::Conflict(format!(
                     "{path} has changed since the proposal was made"
@@ -745,11 +789,10 @@ fn evaluate(
     }
     let patch = read_patch(ctx, state, proposal)?;
     let changes = apply_patch(&patch, |p| snap.text(p).map(str::to_string))?;
-    let touched: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+    let mut touched: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+    touched.sort_unstable();
     let based: Vec<&str> = bases.keys().map(String::as_str).collect();
-    let mut sorted = touched.clone();
-    sorted.sort_unstable();
-    if sorted != based {
+    if touched != based {
         return Err(Error::Proposal(format!(
             "proposal {} touches files its recorded base does not cover",
             proposal.id
@@ -768,27 +811,200 @@ pub struct Applied {
     pub changes: Vec<FileChange>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Point<'a> {
+    BeforeCommit { index: usize, path: &'a str },
+    BeforeSync { index: usize, path: &'a str },
+    BeforeArchive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    Prepared,
+    Committing,
+    Committed,
+    Archived,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Journal {
+    pub proposal: String,
+    pub phase: Phase,
+    pub backup: Option<String>,
+    pub changes: Vec<JournalChange>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalChange {
+    pub path: String,
+    pub existed_before: bool,
+    pub exists_after: bool,
+    pub staged: Option<String>,
+}
+
+const JOURNAL: &str = "journal";
+
+fn write_journal(state: &State, journal: &Journal) -> Result<()> {
+    let dir = state
+        .sub(JOURNAL, true)?
+        .ok_or_else(|| Error::Proposal("journal folder missing".into()))?;
+    let text = serde_json::to_string_pretty(journal)?;
+    let name = format!("{}.json", journal.proposal);
+    dir.write_atomic(&name, text.as_bytes())
+        .and_then(|()| state.dir.sync())
+        .map_err(|e| io_err(&state.path.join(JOURNAL), e))
+}
+
+fn remove_journal(state: &State, id: &str) -> Result<()> {
+    if let Some(dir) = state.sub(JOURNAL, false)? {
+        match dir.remove_file(&format!("{id}.json")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(&state.path.join(JOURNAL), e)),
+        }
+        dir.sync()
+            .map_err(|e| io_err(&state.path.join(JOURNAL), e))?;
+    }
+    Ok(())
+}
+
+fn read_journals(state: &State) -> Result<Vec<Journal>> {
+    let Some(dir) = state.sub(JOURNAL, false)? else {
+        return Ok(Vec::new());
+    };
+    let base = state.path.join(JOURNAL);
+    let mut out = Vec::new();
+    for entry in dir.entries().map_err(|e| io_err(&base, e))? {
+        if entry.name.starts_with('.') || !entry.name.ends_with(".json") {
+            continue;
+        }
+        let text = read_in(&dir, &base, &entry.name, RECORD_LIMIT)?;
+        let journal: Journal = serde_json::from_str(&text)
+            .map_err(|e| Error::Proposal(format!("{}: {e}", base.join(&entry.name).display())))?;
+        out.push(journal);
+    }
+    Ok(out)
+}
+
+fn parts_of(rel: &str) -> (Vec<&str>, &str) {
+    fsx::split(rel)
+}
+
+fn discard_staged(root: &Dir, journal: &Journal, state_id: Option<fsx::DirId>) {
+    for c in &journal.changes {
+        if let Some(tmp) = &c.staged {
+            let (parents, _) = parts_of(&c.path);
+            if let Ok(dir) = fsx::open_guarded(root, &parents, false, state_id) {
+                let _ = dir.remove_file(tmp);
+            }
+        }
+    }
+}
+
+fn finish_committed(state: &State, journal: &Journal, now: &Zoned) -> Result<()> {
+    let mut proposal = load_from(state, &journal.proposal)?;
+    if proposal.status == Status::Proposed {
+        proposal.status = Status::Applied;
+        proposal.decided = Some(timestamp(now));
+        save_record(state, &proposal)?;
+    }
+    archive(state, &proposal)?;
+    remove_journal(state, &journal.proposal)
+}
+
+fn journal_gate(root: &Dir, state: &State, now: &Zoned) -> Result<()> {
+    let state_id = state.dir.id().ok();
+    for journal in read_journals(state)? {
+        match journal.phase {
+            Phase::Prepared => {
+                discard_staged(root, &journal, state_id);
+                remove_journal(state, &journal.proposal)?;
+            }
+            Phase::Committed | Phase::Archived => finish_committed(state, &journal, now)?,
+            Phase::Committing => {
+                return Err(Error::Refused(format!(
+                    "an interrupted apply of {} left the context partly changed; run crgp review recover to restore the files it touched from {}",
+                    journal.proposal,
+                    journal
+                        .backup
+                        .as_deref()
+                        .map(|b| state.path.join("backups").join(b).display().to_string())
+                        .unwrap_or_else(|| "the backups".into())
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn apply(ctx: &Context, id: &str, now: &Zoned) -> Result<Applied> {
-    apply_with_hook(ctx, id, now, &mut |_, _| Ok(()))
+    apply_with_hook(ctx, id, now, &mut |_| Ok(()))
 }
 
 struct Staged {
     dir: Dir,
+    dir_id: fsx::DirId,
+    parents: Vec<String>,
     name: String,
     staged: Option<String>,
+}
+
+fn verify_live(
+    root: &Dir,
+    s: &Staged,
+    change: &FileChange,
+    state_id: Option<fsx::DirId>,
+    max: u64,
+) -> io::Result<()> {
+    let parents: Vec<&str> = s.parents.iter().map(String::as_str).collect();
+    let current = fsx::open_guarded(root, &parents, false, state_id)?;
+    if current.id()? != s.dir_id {
+        return Err(io::Error::other(format!(
+            "the folder holding {} was moved or replaced during the apply",
+            change.path
+        )));
+    }
+    match &change.before {
+        None => {
+            if s.dir.kind(&s.name)?.is_some() {
+                return Err(io::Error::other(format!(
+                    "{} was created by another writer during the apply",
+                    change.path
+                )));
+            }
+        }
+        Some(before) => {
+            let live = s
+                .dir
+                .read_file(&s.name, max)
+                .map_err(|e| io::Error::other(format!("{}: {e}", change.path)))?;
+            if Sha256::digest(&live).as_slice() != Sha256::digest(before.as_bytes()).as_slice() {
+                return Err(io::Error::other(format!(
+                    "{} was changed by another writer during the apply",
+                    change.path
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn apply_with_hook(
     ctx: &Context,
     id: &str,
     now: &Zoned,
-    before_commit: &mut dyn FnMut(usize, &str) -> io::Result<()>,
+    hook: &mut dyn FnMut(Point<'_>) -> io::Result<()>,
 ) -> Result<Applied> {
     check_id(id)?;
-    let state =
-        State::open(ctx, false)?.ok_or_else(|| Error::Proposal(format!("no proposal {id}")))?;
+    let root = open_root(ctx)?;
+    let state = State::open_in(ctx, &root, false)?
+        .ok_or_else(|| Error::Proposal(format!("no proposal {id}")))?;
     let _lock = state.lock()?;
-    refuse_if_journal(&state)?;
+    journal_gate(&root, &state, now)?;
+    let state_id = state.dir.id().ok();
     let mut proposal = load_from(&state, id)?;
     if proposal.status != Status::Proposed {
         return Err(Error::Refused(format!(
@@ -796,7 +1012,6 @@ pub fn apply_with_hook(
             proposal.status.as_str()
         )));
     }
-    let root = open_root(ctx)?;
     let snap = Snapshot::take_from(ctx, &root)?;
     let changes = match evaluate(ctx, &state, &root, &snap, &proposal) {
         Ok(c) => c,
@@ -820,6 +1035,7 @@ pub fn apply_with_hook(
                 .join("\n")
         )));
     }
+    let max = ctx.config.limits.max_file_bytes;
 
     let stamp = now.strftime("%Y%m%d-%H%M%S").to_string();
     let backup_name = format!("{id}-{stamp}-{}", &fsx::random_suffix()[..6]);
@@ -829,40 +1045,32 @@ pub fn apply_with_hook(
         let backups = state
             .sub("backups", true)?
             .ok_or_else(|| Error::Proposal("backups folder missing".into()))?;
-        let dir = backups
-            .create_dir(&backup_name, fsx::private_dir_mode())
-            .map_err(|e| io_err(&backup_path, e))?;
-        for c in changes.iter().filter(|c| c.before.is_some()) {
-            let (parent, name) =
-                fsx::parent_of(&dir, &c.path, true).map_err(|e| io_err(&backup_path, e))?;
-            parent
-                .write_new(&name, c.before.as_deref().unwrap_or("").as_bytes())
-                .map_err(|e| io_err(&backup_path.join(&c.path), e))?;
-        }
+        let written = (|| -> io::Result<()> {
+            let dir = backups.create_dir(&backup_name, fsx::private_dir_mode())?;
+            for c in changes.iter().filter(|c| c.before.is_some()) {
+                let (parent, name) = fsx::parent_of(&dir, &c.path, true)?;
+                parent.write_new(&name, c.before.as_deref().unwrap_or("").as_bytes())?;
+                parent.sync()?;
+            }
+            dir.sync()?;
+            backups.sync()?;
+            state.dir.sync()
+        })();
+        written.map_err(|e| io_err(&backup_path, e))?;
     }
 
-    let journal = state
-        .sub("journal", true)?
-        .ok_or_else(|| Error::Proposal("journal folder missing".into()))?;
-    let journal_name = format!("{id}.json");
-    let journal_text = serde_json::to_string_pretty(&serde_json::json!({
-        "proposal": id,
-        "backup": needs_backup.then(|| backup_path.to_string_lossy().into_owned()),
-        "changes": changes.iter().map(|c| serde_json::json!({
-            "path": c.path,
-            "existed_before": c.before.is_some(),
-            "exists_after": c.after.is_some(),
-        })).collect::<Vec<_>>(),
-    }))?;
-    journal
-        .write_atomic(&journal_name, journal_text.as_bytes())
-        .map_err(|e| io_err(&state.path.join("journal"), e))?;
-
     let mut staged: Vec<Staged> = Vec::new();
+    let mut journal = Journal {
+        proposal: id.to_string(),
+        phase: Phase::Prepared,
+        backup: needs_backup.then(|| backup_name.clone()),
+        changes: Vec::new(),
+    };
     for c in &changes {
         let step = (|| -> io::Result<Staged> {
-            let (dir, name) = fsx::parent_of(&root, &c.path, c.after.is_some())?;
-            match dir.kind(&name)? {
+            let (parents, name) = parts_of(&c.path);
+            let dir = fsx::open_guarded(&root, &parents, c.after.is_some(), state_id)?;
+            match dir.kind(name)? {
                 None | Some(EntryKind::File) => {}
                 Some(EntryKind::Symlink) => {
                     return Err(io::Error::other(format!("{} is a symbolic link", c.path)));
@@ -874,17 +1082,30 @@ pub fn apply_with_hook(
                     )));
                 }
             }
-            let staged = match &c.after {
+            let tmp = match &c.after {
                 Some(text) => Some(dir.stage(text.as_bytes())?),
                 None => None,
             };
-            Ok(Staged { dir, name, staged })
+            Ok(Staged {
+                dir_id: dir.id()?,
+                dir,
+                parents: parents.iter().map(|p| p.to_string()).collect(),
+                name: name.to_string(),
+                staged: tmp,
+            })
         })();
         match step {
-            Ok(s) => staged.push(s),
+            Ok(s) => {
+                journal.changes.push(JournalChange {
+                    path: c.path.clone(),
+                    existed_before: c.before.is_some(),
+                    exists_after: c.after.is_some(),
+                    staged: s.staged.clone(),
+                });
+                staged.push(s);
+            }
             Err(e) => {
                 discard(&staged);
-                let _ = journal.remove_file(&journal_name);
                 return Err(Error::Refused(format!(
                     "could not stage {}: {e}; nothing was changed",
                     c.path
@@ -892,58 +1113,100 @@ pub fn apply_with_hook(
             }
         }
     }
+    if let Err(e) = write_journal(&state, &journal) {
+        discard(&staged);
+        return Err(e);
+    }
+    journal.phase = Phase::Committing;
+    if let Err(e) = write_journal(&state, &journal) {
+        discard(&staged);
+        let _ = remove_journal(&state, id);
+        return Err(e);
+    }
 
-    let mut committed = 0;
+    let mut mutated = vec![false; changes.len()];
     let mut failure: Option<(String, io::Error)> = None;
     for (i, (c, s)) in changes.iter().zip(&staged).enumerate() {
-        let result = before_commit(i, &c.path).and_then(|()| {
-            match &s.staged {
-                Some(tmp) => s.dir.rename(tmp, &s.name)?,
-                None => s.dir.remove_file(&s.name)?,
+        let result = (|| -> io::Result<()> {
+            hook(Point::BeforeCommit {
+                index: i,
+                path: &c.path,
+            })?;
+            verify_live(&root, s, c, state_id, max)?;
+            match (&s.staged, &c.before) {
+                (Some(tmp), None) => s.dir.rename_noreplace(tmp, &s.name)?,
+                (Some(tmp), Some(_)) => s.dir.rename(tmp, &s.name)?,
+                (None, _) => s.dir.remove_file(&s.name)?,
             }
+            mutated[i] = true;
+            hook(Point::BeforeSync {
+                index: i,
+                path: &c.path,
+            })?;
             s.dir.sync()
-        });
-        match result {
-            Ok(()) => committed += 1,
-            Err(e) => {
-                failure = Some((c.path.clone(), e));
-                break;
-            }
+        })();
+        if let Err(e) = result {
+            failure = Some((c.path.clone(), e));
+            break;
         }
     }
     if let Some((path, e)) = failure {
-        discard(&staged[committed..]);
+        let unmutated: Vec<&Staged> = staged
+            .iter()
+            .zip(&mutated)
+            .filter(|(_, m)| !**m)
+            .map(|(s, _)| s)
+            .collect();
+        for s in unmutated {
+            if let Some(tmp) = &s.staged {
+                let _ = s.dir.remove_file(tmp);
+            }
+        }
         let mut rollback_errors = Vec::new();
-        for (c, s) in changes[..committed].iter().zip(&staged).rev() {
+        for ((c, s), m) in changes.iter().zip(&staged).zip(&mutated).rev() {
+            if !*m {
+                continue;
+            }
             let undone = match &c.before {
                 Some(text) => s.dir.write_atomic(&s.name, text.as_bytes()),
-                None => s.dir.remove_file(&s.name),
+                None => s.dir.remove_file(&s.name).and_then(|()| s.dir.sync()),
             };
             if let Err(err) = undone {
                 rollback_errors.push(format!("{}: {err}", c.path));
             }
         }
         if rollback_errors.is_empty() {
-            let _ = journal.remove_file(&journal_name);
+            remove_journal(&state, id)?;
             return Err(Error::Refused(format!(
                 "applying {id} failed at {path} ({e}); every change was rolled back"
             )));
         }
         return Err(Error::Refused(format!(
-            "applying {id} failed at {path} ({e}) and the rollback also failed ({}); restore from {} using the journal at {}",
+            "applying {id} failed at {path} ({e}) and the rollback also failed ({}); run crgp review recover to restore from {}",
             rollback_errors.join("; "),
-            backup_path.display(),
-            state.path.join("journal").join(&journal_name).display()
+            backup_path.display()
         )));
     }
 
+    journal.phase = Phase::Committed;
+    for jc in journal.changes.iter_mut() {
+        jc.staged = None;
+    }
+    write_journal(&state, &journal)?;
     proposal.status = Status::Applied;
     proposal.decided = Some(timestamp(now));
     save_record(&state, &proposal)?;
-    archive(&state, &proposal)?;
-    journal
-        .remove_file(&journal_name)
-        .map_err(|e| io_err(&state.path.join("journal"), e))?;
+    let archived = hook(Point::BeforeArchive)
+        .map_err(|e| io_err(&state.path.join("archive"), e))
+        .and_then(|()| archive(&state, &proposal));
+    if let Err(e) = archived {
+        return Err(Error::Refused(format!(
+            "{id} was applied, but archiving it failed ({e}); the journal records the apply as committed and the next review command finishes it"
+        )));
+    }
+    journal.phase = Phase::Archived;
+    write_journal(&state, &journal)?;
+    remove_journal(&state, id)?;
     Ok(Applied {
         proposal,
         backup: needs_backup.then_some(backup_path),
@@ -959,23 +1222,88 @@ fn discard(staged: &[Staged]) {
     }
 }
 
-fn refuse_if_journal(state: &State) -> Result<()> {
-    let pending = state.journal_entries()?;
-    if pending.is_empty() {
-        return Ok(());
+#[derive(Debug, Clone, Default)]
+pub struct Recovered {
+    pub restored: Vec<String>,
+    pub finished: Vec<String>,
+    pub discarded: Vec<String>,
+}
+
+pub fn recover(ctx: &Context, now: &Zoned) -> Result<Recovered> {
+    let mut out = Recovered::default();
+    let root = open_root(ctx)?;
+    let Some(state) = State::open_in(ctx, &root, false)? else {
+        return Ok(out);
+    };
+    let _lock = state.lock()?;
+    let state_id = state.dir.id().ok();
+    for journal in read_journals(&state)? {
+        match journal.phase {
+            Phase::Prepared => {
+                discard_staged(&root, &journal, state_id);
+                remove_journal(&state, &journal.proposal)?;
+                out.discarded.push(journal.proposal);
+            }
+            Phase::Committed | Phase::Archived => {
+                finish_committed(&state, &journal, now)?;
+                out.finished.push(journal.proposal);
+            }
+            Phase::Committing => {
+                restore(&root, &state, &journal, state_id)?;
+                discard_staged(&root, &journal, state_id);
+                remove_journal(&state, &journal.proposal)?;
+                out.restored.push(journal.proposal);
+            }
+        }
     }
-    Err(Error::Refused(format!(
-        "an interrupted apply left a journal in {} ({}); restore the files from the backups it names, then remove it",
-        state.path.join("journal").display(),
-        pending.join(", ")
-    )))
+    Ok(out)
+}
+
+fn restore(
+    root: &Dir,
+    state: &State,
+    journal: &Journal,
+    state_id: Option<fsx::DirId>,
+) -> Result<()> {
+    let backups = match &journal.backup {
+        Some(name) => Some(
+            state
+                .sub("backups", false)?
+                .ok_or_else(|| Error::Proposal("backups folder missing".into()))?
+                .sub(name)
+                .map_err(|e| io_err(&state.path.join("backups").join(name), e))?,
+        ),
+        None => None,
+    };
+    for c in &journal.changes {
+        let (parents, name) = parts_of(&c.path);
+        let fail = |e: io::Error| io_err(Path::new(&c.path), e);
+        if c.existed_before {
+            let backup = backups
+                .as_ref()
+                .ok_or_else(|| Error::Proposal(format!("no backup recorded for {}", c.path)))?;
+            let bytes = fsx::read_rel(backup, &c.path, u64::MAX)
+                .map_err(|e| Error::Proposal(format!("backup of {}: {e}", c.path)))?;
+            let dir = fsx::open_guarded(root, &parents, true, state_id).map_err(fail)?;
+            dir.write_atomic(name, &bytes).map_err(fail)?;
+        } else if let Ok(dir) = fsx::open_guarded(root, &parents, false, state_id)
+            && dir.kind(name).map_err(fail)? == Some(EntryKind::File)
+        {
+            dir.remove_file(name)
+                .and_then(|()| dir.sync())
+                .map_err(fail)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn reject(ctx: &Context, id: &str, now: &Zoned) -> Result<Proposal> {
     check_id(id)?;
-    let state =
-        State::open(ctx, false)?.ok_or_else(|| Error::Proposal(format!("no proposal {id}")))?;
+    let root = open_root(ctx)?;
+    let state = State::open_in(ctx, &root, false)?
+        .ok_or_else(|| Error::Proposal(format!("no proposal {id}")))?;
     let _lock = state.lock()?;
+    journal_gate(&root, &state, now)?;
     let mut proposal = load_from(&state, id)?;
     if proposal.status != Status::Proposed {
         return Err(Error::Refused(format!(
@@ -1012,11 +1340,12 @@ pub struct Sweep {
 
 pub fn sweep(ctx: &Context, now: &Zoned) -> Result<Sweep> {
     let mut out = Sweep::default();
-    let Some(state) = State::open(ctx, false)? else {
+    let root = open_root(ctx)?;
+    let Some(state) = State::open_in(ctx, &root, false)? else {
         return Ok(out);
     };
     let _lock = state.lock()?;
-    let root = open_root(ctx)?;
+    journal_gate(&root, &state, now)?;
     let snap = Snapshot::take_from(ctx, &root)?;
     for mut proposal in list_from(&state)? {
         if !is_stalled(ctx, &proposal, now) {
