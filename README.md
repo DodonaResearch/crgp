@@ -19,7 +19,6 @@ Fuller documentation will live in this repository's `docs/` folder, starting at
 | `schema/proposal.schema.json` | The schema version this implementation validates against |
 | `crates/crgp-core/` | The library: configuration, checks, measures, search, routing and amendments |
 | `crates/crgp/` | The binary: command line and MCP server |
-| `launch/` | The launch post, for publication on xowx.org |
 
 ## What a context is
 
