@@ -2004,6 +2004,7 @@ fn apply_refuses_files_with_extended_attributes_or_special_bits() {
     if tagged {
         let err = amend::apply(&ctx, &made.proposal.id, &now()).unwrap_err();
         assert!(err.to_string().contains("extended attributes"), "{err}");
+        assert!(!ctx.state_dir().join("backups").exists());
         rustix::fs::fremovexattr(&handle, "user.crgp-test").unwrap();
     }
     for mode in [0o4644, 0o2644] {
@@ -2191,6 +2192,7 @@ fn a_macos_acl_is_refused_before_any_write() {
     let err = amend::apply(&ctx, &made.proposal.id, &now()).unwrap_err();
     assert!(err.to_string().contains("access control list"), "{err}");
     assert!(!err.to_string().contains("rolled back"), "{err}");
+    assert!(!ctx.state_dir().join("backups").exists());
     assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
     assert!(journal_files(&ctx).is_empty());
     assert!(staged_files(&ctx).is_empty());
@@ -2217,6 +2219,18 @@ fn a_macos_acl_is_refused_before_any_write() {
 #[test]
 fn an_apply_that_crosses_the_context_byte_budget_is_refused() {
     let (_dir, ctx) = scaffolded();
+    for duplicate in ["OPERATIONS.md", "operations.md"] {
+        let mut config = ctx.config.clone();
+        config.orchestration = duplicate.into();
+        let err = Context::with_config(&ctx.root, config).unwrap_err();
+        assert!(err.to_string().contains("own file"), "{err}");
+    }
+    std::fs::hard_link(ctx.root.join("OPERATIONS.md"), ctx.root.join("ALIAS.md")).unwrap();
+    let mut aliased = ctx.config.clone();
+    aliased.orchestration = "ALIAS.md".into();
+    let err = Context::with_config(&ctx.root, aliased).unwrap_err();
+    assert!(err.to_string().contains("same file"), "{err}");
+    std::fs::remove_file(ctx.root.join("ALIAS.md")).unwrap();
     let current = crgp_core::snapshot::Snapshot::take(&ctx)
         .unwrap()
         .byte_count;
@@ -2335,5 +2349,142 @@ fn a_failed_restore_cleanup_keeps_the_staging_name_for_a_retry() {
     assert_eq!(
         std::fs::read_to_string(ctx.root.join("ops/deployment.md")).unwrap(),
         b
+    );
+}
+
+fn stage_files_in(dir: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".crgp-stage"))
+        .map(|e| e.path())
+        .collect()
+}
+
+#[test]
+fn an_edit_to_a_committed_file_stops_the_inline_rollback() {
+    let (_dir, ctx) = scaffolded();
+    let (made, _, _) = two_file_proposal(&ctx);
+    let root = ctx.root.clone();
+    let err = amend::apply_with_hook(&ctx, &made.proposal.id, &now(), &mut |point| {
+        if matches!(point, Point::BeforeSync { index: 1, .. }) {
+            std::fs::write(root.join("ORCHESTRATE.md"), "edited by someone else\n")?;
+            return Err(std::io::Error::other("simulated failure"));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("conflict"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        "edited by someone else\n"
+    );
+    assert_eq!(journal_files(&ctx).len(), 1);
+}
+
+#[test]
+fn an_edit_after_a_restore_is_staged_stops_recovery_for_that_file() {
+    let (_dir, ctx) = scaffolded();
+    let (made, _, _) = two_file_proposal(&ctx);
+    let id = made.proposal.id.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = amend::apply_with_hook(&ctx, &id, &now(), &mut |point| {
+            if matches!(point, Point::BeforeSync { index: 1, .. }) {
+                panic!("simulated crash");
+            }
+            Ok(())
+        });
+    }));
+    assert!(crashed.is_err());
+    let root = ctx.root.clone();
+    let done = amend::recover_with_hook(&ctx, &now(), &mut |point| {
+        if let Point::RestoreStaged {
+            path: "ORCHESTRATE.md",
+        } = point
+        {
+            std::fs::write(root.join("ORCHESTRATE.md"), "edited during recovery\n")?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(done.restored.is_empty());
+    assert_eq!(done.unresolved.len(), 1);
+    assert!(
+        done.unresolved[0]
+            .1
+            .iter()
+            .any(|p| p.contains("changed during recovery")),
+        "{:?}",
+        done.unresolved
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        "edited during recovery\n"
+    );
+    assert_eq!(journal_files(&ctx).len(), 1);
+}
+
+#[test]
+fn a_staged_copy_changed_before_publication_is_never_published() {
+    let (_dir, ctx) = scaffolded();
+    let (made, a, b) = two_file_proposal(&ctx);
+    let root = ctx.root.clone();
+    let err = amend::apply_with_hook(&ctx, &made.proposal.id, &now(), &mut |point| {
+        if point == (Point::AfterStage { index: 0 }) {
+            for staged in stage_files_in(&root) {
+                let mut text = std::fs::read_to_string(&staged)?;
+                text.push_str("tampered\n");
+                std::fs::write(&staged, text)?;
+            }
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("staged copy of ORCHESTRATE.md changed"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        a
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ops/deployment.md")).unwrap(),
+        b
+    );
+    assert!(journal_files(&ctx).is_empty());
+    assert!(staged_files(&ctx).is_empty());
+}
+
+#[test]
+fn a_failed_forward_cleanup_keeps_the_journal_for_a_retry() {
+    if running_as_root() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, ctx) = scaffolded();
+    let (made, a, _) = two_file_proposal(&ctx);
+    let root = ctx.root.clone();
+    let root_mode = mode_of(&root);
+    let err = amend::apply_with_hook(&ctx, &made.proposal.id, &now(), &mut |point| {
+        if point == (Point::AfterStage { index: 1 }) {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555))?;
+            return Err(std::io::Error::other("simulated staging failure"));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    std::fs::set_permissions(&ctx.root, std::fs::Permissions::from_mode(root_mode)).unwrap();
+    assert!(err.to_string().contains("journal is kept"), "{err}");
+    assert_eq!(journal_files(&ctx).len(), 1);
+    assert!(!staged_files(&ctx).is_empty());
+    let done = amend::recover(&ctx, &now()).unwrap();
+    assert_eq!(done.discarded, vec![made.proposal.id.clone()]);
+    assert!(staged_files(&ctx).is_empty());
+    assert!(journal_files(&ctx).is_empty());
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        a
     );
 }

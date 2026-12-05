@@ -372,3 +372,74 @@ fn a_slow_reader_applies_backpressure_instead_of_queuing_without_bound() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn cancelled_requests_under_load_do_not_wedge_the_server() {
+    use std::io::{BufRead, BufReader, Write};
+    let dir = init_with_concurrency(1);
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_crgp"))
+        .arg("--root")
+        .arg(dir.path())
+        .arg("serve")
+        .env_remove("CRGP_ROOT")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let writer = std::thread::spawn(move || {
+        let mut out = String::new();
+        out.push_str("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"cancel\",\"version\":\"1\"}}}\n");
+        out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+        for id in 1..=60 {
+            out.push_str(&format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"audit\",\"arguments\":{{}}}}}}\n"
+            ));
+            out.push_str(&format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":{id}}}}}\n"
+            ));
+        }
+        out.push_str("{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"text\":\"rollback\"}}}\n");
+        stdin.write_all(out.as_bytes()).unwrap();
+        stdin
+    });
+    let (found, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if line.contains("\"id\":999") {
+                let _ = found.send(line);
+                break;
+            }
+        }
+    });
+    let line = done
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the request after the cancelled ones is answered");
+    assert!(line.contains("deployment"), "{line}");
+    drop(writer.join().unwrap());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[tokio::test]
+async fn an_oversized_response_is_refused_with_an_error() {
+    let dir = init();
+    let config = dir.path().join("crgp.toml");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("max_response_bytes = 8388608", "max_response_bytes = 1000");
+    std::fs::write(&config, text).unwrap();
+    let client = client_for(dir.path()).await;
+    let read = client
+        .call_tool(
+            CallToolRequestParams::new("read_file")
+                .with_arguments(args(json!({"path": "ops/deployment.md"}))),
+        )
+        .await;
+    let err = read.expect_err("an oversized response is refused");
+    assert!(err.to_string().contains("max_response_bytes"), "{err}");
+    client.cancel().await.unwrap();
+}
