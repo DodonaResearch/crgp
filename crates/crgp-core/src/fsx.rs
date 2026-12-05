@@ -5,9 +5,31 @@ use std::os::fd::OwnedFd;
 use std::path::{Component, Path};
 
 use rustix::fs::{
-    AtFlags, CWD, FileType, FlockOperation, Mode, OFlags, RenameFlags, flock, fstat, fsync,
-    mkdirat, openat, renameat, renameat_with, statat, unlinkat,
+    AtFlags, CWD, FileType, FlockOperation, Gid, Mode, OFlags, RawMode, RenameFlags, Uid, fchmod,
+    fchown, flock, fstat, fsync, mkdirat, openat, renameat, renameat_with, statat, unlinkat,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Perms {
+    pub mode: RawMode,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl Perms {
+    pub fn mode_octal(&self) -> String {
+        format!("{:o}", self.mode)
+    }
+
+    pub fn from_parts(mode: &str, uid: u32, gid: u32) -> Option<Perms> {
+        let mode = RawMode::from_str_radix(mode, 8).ok()?;
+        Some(Perms {
+            mode: mode & 0o7777,
+            uid,
+            gid,
+        })
+    }
+}
 
 const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -109,6 +131,10 @@ fn check_name(name: &str) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+pub fn stage_name() -> String {
+    format!(".crgp-stage-{}", random_suffix())
 }
 
 pub fn random_suffix() -> String {
@@ -329,23 +355,53 @@ impl Dir {
         Ok(data)
     }
 
-    pub fn write_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+    pub fn perms(&self, name: &str) -> io::Result<Option<Perms>> {
         check_name(name)?;
+        match statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => Ok(Some(Perms {
+                mode: st.st_mode & 0o7777,
+                uid: st.st_uid,
+                gid: st.st_gid,
+            })),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn write_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.write_new_with(name, bytes, None)
+    }
+
+    pub fn write_new_with(&self, name: &str, bytes: &[u8], perms: Option<Perms>) -> io::Result<()> {
+        check_name(name)?;
+        let initial = if perms.is_some() {
+            Mode::RUSR | Mode::WUSR
+        } else {
+            file_mode()
+        };
         let fd = openat(
             &self.fd,
             name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            file_mode(),
+            initial,
         )?;
+        if let Some(p) = perms {
+            let _ = fchown(&fd, Some(Uid::from_raw(p.uid)), Some(Gid::from_raw(p.gid)));
+            fchmod(&fd, Mode::from_raw_mode(p.mode))?;
+        }
         let mut file = File::from(fd);
         file.write_all(bytes)?;
         file.sync_all()
     }
 
     pub fn stage(&self, bytes: &[u8]) -> io::Result<String> {
+        self.stage_with(bytes, None)
+    }
+
+    pub fn stage_with(&self, bytes: &[u8], perms: Option<Perms>) -> io::Result<String> {
         loop {
-            let name = format!(".crgp-stage-{}", random_suffix());
-            match self.write_new(&name, bytes) {
+            let name = stage_name();
+            match self.write_new_with(&name, bytes, perms) {
                 Ok(()) => return Ok(name),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -354,13 +410,22 @@ impl Dir {
     }
 
     pub fn write_atomic(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.write_atomic_with(name, bytes, None)
+    }
+
+    pub fn write_atomic_with(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        perms: Option<Perms>,
+    ) -> io::Result<()> {
         check_name(name)?;
         match self.kind(name)? {
             None | Some(EntryKind::File) => {}
             Some(EntryKind::Symlink) => return Err(symlink_error(name)),
             Some(_) => return Err(io::Error::other(format!("{name} is not a regular file"))),
         }
-        let staged = self.stage(bytes)?;
+        let staged = self.stage_with(bytes, perms)?;
         if let Err(e) = self.rename(&staged, name) {
             let _ = self.remove_file(&staged);
             return Err(e);
@@ -605,6 +670,27 @@ mod tests {
         let dir = Dir::open_root(root.path()).unwrap();
         let err = open_guarded(&dir, &[], false, Some(dir.id().unwrap())).unwrap_err();
         assert!(is_inside_state(&err));
+    }
+
+    #[test]
+    fn writes_can_carry_the_original_permissions() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_root(root.path()).unwrap();
+        dir.write_new("a.md", b"x").unwrap();
+        let perms = Perms::from_parts("600", 0, 0).map(|p| Perms {
+            uid: dir.perms("a.md").unwrap().unwrap().uid,
+            gid: dir.perms("a.md").unwrap().unwrap().gid,
+            ..p
+        });
+        dir.write_atomic_with("a.md", b"y", perms).unwrap();
+        assert_eq!(dir.perms("a.md").unwrap().unwrap().mode_octal(), "600");
+        let wide = Perms::from_parts("640", 0, 0).map(|p| Perms {
+            uid: dir.perms("a.md").unwrap().unwrap().uid,
+            gid: dir.perms("a.md").unwrap().unwrap().gid,
+            ..p
+        });
+        dir.write_atomic_with("a.md", b"z", wide).unwrap();
+        assert_eq!(dir.perms("a.md").unwrap().unwrap().mode_octal(), "640");
     }
 
     #[test]
