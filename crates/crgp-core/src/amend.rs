@@ -1318,6 +1318,7 @@ pub fn apply_with_hook(
         )));
     }
     let max = ctx.config.limits.max_file_bytes;
+    preflight(&root, &changes, state_id)?;
 
     let stamp = now.strftime("%Y%m%d-%H%M%S").to_string();
     let backup_name = format!("{id}-{stamp}-{}", &fsx::random_suffix()[..6]);
@@ -1418,6 +1419,7 @@ pub fn apply_with_hook(
         }
     }
     write_journal(&state, &journal)?;
+    let mut sources: Vec<Option<(fsx::DirId, fsx::Perms)>> = vec![None; changes.len()];
     for (i, (c, s)) in changes.iter().zip(&staged).enumerate() {
         let created = match (&c.after, &s.staged, s.perms) {
             (Some(text), Some(tmp), Some(perms)) => s
@@ -1434,21 +1436,35 @@ pub fn apply_with_hook(
                 .and_then(|()| hook(Point::AfterStage { index: i })),
             _ => Ok(()),
         };
-        if let Err(e) = created {
-            discard(&staged);
-            remove_journal(&state, id)?;
-            return Err(Error::Refused(format!(
-                "could not stage {}: {e}; nothing was changed",
-                c.path
-            )));
+        let captured = created.and_then(|()| match &s.staged {
+            Some(tmp) => match (s.dir.entry_id(tmp)?, s.dir.perms(tmp)?) {
+                (Some(staged_id), Some(staged_perms)) => {
+                    sources[i] = Some((staged_id, staged_perms));
+                    Ok(())
+                }
+                _ => Err(io::Error::other("the staged copy vanished")),
+            },
+            None => Ok(()),
+        });
+        if let Err(e) = captured {
+            return Err(abandon(
+                &state,
+                id,
+                &staged,
+                &format!("could not stage {}: {e}; nothing was changed", c.path),
+            ));
         }
     }
     journal.phase = Phase::Committing;
     if let Err(e) = write_journal(&state, &journal) {
-        discard(&staged);
-        let _ = remove_journal(&state, id);
-        return Err(e);
+        return Err(abandon(
+            &state,
+            id,
+            &staged,
+            &format!("could not record the commit phase ({e}); nothing was changed"),
+        ));
     }
+    let mut published: Vec<Option<fsx::DirId>> = vec![None; changes.len()];
 
     let mut mutated = vec![false; changes.len()];
     let mut failure: Option<(String, io::Error)> = None;
@@ -1459,12 +1475,14 @@ pub fn apply_with_hook(
                 path: &c.path,
             })?;
             verify_live(&root, s, c, state_id, max)?;
+            verify_source(s, c, sources[i], max)?;
             match (&s.staged, &c.before) {
                 (Some(tmp), None) => s.dir.rename_noreplace(tmp, &s.name)?,
                 (Some(tmp), Some(_)) => s.dir.rename(tmp, &s.name)?,
                 (None, _) => s.dir.remove_file(&s.name)?,
             }
             mutated[i] = true;
+            published[i] = s.dir.entry_id(&s.name).ok().flatten();
             hook(Point::BeforeSync {
                 index: i,
                 path: &c.path,
@@ -1483,12 +1501,12 @@ pub fn apply_with_hook(
             .filter(|(_, m)| !**m)
             .map(|(s, _)| s)
             .collect();
+        let mut rollback_errors = Vec::new();
         for s in unmutated {
-            if let Some(tmp) = &s.staged {
-                let _ = s.dir.remove_file(tmp);
+            if let Err(err) = discard_one(s) {
+                rollback_errors.push(format!("{}: {err}", s.name));
             }
         }
-        let mut rollback_errors = Vec::new();
         for ((c, jc), m) in changes.iter().zip(journal.changes.iter_mut()).zip(&mutated) {
             jc.restore_staged = (*m && c.before.is_some()).then(fsx::stage_name);
         }
@@ -1505,6 +1523,11 @@ pub fn apply_with_hook(
             .rev()
         {
             if !*m {
+                continue;
+            }
+            let index = changes.iter().position(|x| x.path == c.path).unwrap_or(0);
+            if let Err(err) = revalidate_undo(&root, s, c, published[index], state_id, max) {
+                rollback_errors.push(format!("{}: conflict: {err}", c.path));
                 continue;
             }
             let undone = match (&c.before, &jc.restore_staged) {
@@ -1563,12 +1586,133 @@ pub fn apply_with_hook(
     })
 }
 
-fn discard(staged: &[Staged]) {
-    for s in staged {
-        if let Some(tmp) = &s.staged {
-            let _ = s.dir.remove_file(tmp);
+fn discard_one(s: &Staged) -> io::Result<()> {
+    if let Some(tmp) = &s.staged {
+        match s.dir.remove_file(tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        s.dir.sync()?;
+    }
+    Ok(())
+}
+
+fn abandon(state: &State, id: &str, staged: &[Staged], message: &str) -> Error {
+    let cleanup: io::Result<()> = staged.iter().try_for_each(discard_one);
+    match cleanup {
+        Ok(()) => match remove_journal(state, id) {
+            Ok(()) => Error::Refused(message.to_string()),
+            Err(e) => Error::Refused(format!("{message}; the journal could not be removed ({e})")),
+        },
+        Err(e) => Error::Refused(format!(
+            "{message}; removing the staging files failed ({e}), so the journal is kept and the next review command retries"
+        )),
+    }
+}
+
+fn hash_file(dir: &Dir, name: &str, max: u64) -> io::Result<Option<String>> {
+    match stream_hash(dir, name, max) {
+        Ok(h) => Ok(Some(h)),
+        Err(ReadError::Missing) => Ok(None),
+        Err(ReadError::Io(e)) => Err(e),
+        Err(other) => Err(io::Error::other(other.to_string())),
+    }
+}
+
+fn verify_source(
+    s: &Staged,
+    c: &FileChange,
+    source: Option<(fsx::DirId, fsx::Perms)>,
+    max: u64,
+) -> io::Result<()> {
+    let (Some(tmp), Some(after)) = (&s.staged, &c.after) else {
+        return Ok(());
+    };
+    let changed = || {
+        io::Error::other(format!(
+            "the staged copy of {} changed before it was published",
+            c.path
+        ))
+    };
+    let Some((staged_id, staged_perms)) = source else {
+        return Err(changed());
+    };
+    if s.dir.entry_id(tmp)? != Some(staged_id) || s.dir.perms(tmp)? != Some(staged_perms) {
+        return Err(changed());
+    }
+    if s.dir.metadata_problem(tmp)?.is_some() {
+        return Err(changed());
+    }
+    if hash_file(&s.dir, tmp, max.max(after.len() as u64))? != Some(sha256(after)) {
+        return Err(changed());
+    }
+    Ok(())
+}
+
+fn revalidate_undo(
+    root: &Dir,
+    s: &Staged,
+    c: &FileChange,
+    published: Option<fsx::DirId>,
+    state_id: Option<fsx::DirId>,
+    max: u64,
+) -> io::Result<()> {
+    let parents: Vec<&str> = s.parents.iter().map(String::as_str).collect();
+    if fsx::open_guarded(root, &parents, false, state_id)?.id()? != s.dir_id {
+        return Err(io::Error::other("its folder was moved or replaced"));
+    }
+    match &c.after {
+        Some(after) => {
+            if s.dir.entry_id(&s.name)? != published {
+                return Err(io::Error::other("the file was replaced by another writer"));
+            }
+            if hash_file(&s.dir, &s.name, max)? != Some(sha256(after)) {
+                return Err(io::Error::other("the file was edited by another writer"));
+            }
+            if let Some(problem) = s.dir.metadata_problem(&s.name)? {
+                return Err(io::Error::other(problem));
+            }
+        }
+        None => {
+            if s.dir.kind(&s.name)?.is_some() {
+                return Err(io::Error::other("another writer recreated the file"));
+            }
         }
     }
+    Ok(())
+}
+
+fn preflight(root: &Dir, changes: &[FileChange], state_id: Option<fsx::DirId>) -> Result<()> {
+    for c in changes {
+        let (parents, name) = parts_of(&c.path);
+        let fail = |e: io::Error| io_err(Path::new(&c.path), e);
+        let mut depth = parents.len();
+        let dir = loop {
+            match fsx::open_guarded(root, &parents[..depth], false, state_id) {
+                Ok(dir) => break dir,
+                Err(e) if e.kind() == io::ErrorKind::NotFound && depth > 0 => depth -= 1,
+                Err(e) => return Err(fail(e)),
+            }
+        };
+        if depth == parents.len()
+            && let Some(problem) = dir.metadata_problem(name).map_err(fail)?
+        {
+            return Err(Error::Refused(format!(
+                "{} {problem}; crgp only replaces plain files, and nothing was written",
+                c.path
+            )));
+        }
+        if c.after.is_some()
+            && let Some(problem) = dir.inherited_acl_problem().map_err(fail)?
+        {
+            return Err(Error::Refused(format!(
+                "{}: {problem}; nothing was written",
+                c.path
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1713,6 +1857,7 @@ fn restore(
     };
     let mut unexpected = Vec::new();
     let mut plan: Vec<(Dir, String, Step)> = Vec::new();
+    let mut expected: Vec<(fsx::DirId, Option<String>)> = Vec::new();
     for c in &journal.changes {
         let (parents, name) = parts_of(&c.path);
         let fail = |e: io::Error| io_err(Path::new(&c.path), e);
@@ -1770,6 +1915,8 @@ fn restore(
                 continue;
             }
         }
+        let parent_id = dir.id().map_err(fail)?;
+        expected.push((parent_id, hash.clone()));
         plan.push((dir, name.to_string(), step));
     }
     if !unexpected.is_empty() {
@@ -1780,11 +1927,28 @@ fn restore(
         c.restore_staged = matches!(step, Step::Write(_)).then(fsx::stage_name);
     }
     write_journal(state, journal)?;
-    for (c, (dir, name, step)) in journal.changes.iter().zip(&plan) {
+    let mut conflicts = Vec::new();
+    for ((c, (dir, name, step)), (parent_id, before)) in
+        journal.changes.iter().zip(&plan).zip(&expected)
+    {
         let fail = |e: io::Error| io_err(Path::new(&c.path), e);
+        let parents: Vec<&str> = parts_of(&c.path).0;
+        let unchanged = |dir: &Dir| -> io::Result<bool> {
+            let parent = fsx::open_guarded(root, &parents, false, state_id)?;
+            Ok(parent.id()? == *parent_id
+                && hash_file(dir, name, max)? == *before
+                && dir.metadata_problem(name)?.is_none())
+        };
+        let conflict = || format!("{} changed during recovery; left for the steward", c.path);
         match step {
             Step::Keep => {}
-            Step::Remove => dir.remove_file(name).map_err(fail)?,
+            Step::Remove => {
+                if !unchanged(dir).map_err(fail)? {
+                    conflicts.push(conflict());
+                    continue;
+                }
+                dir.remove_file(name).map_err(fail)?;
+            }
             Step::Write(bytes) => {
                 let tmp = c.restore_staged.as_deref().unwrap_or_default();
                 dir.write_new_with(
@@ -1794,12 +1958,17 @@ fn restore(
                 )
                 .map_err(fail)?;
                 hook(Point::RestoreStaged { path: &c.path }).map_err(fail)?;
+                if !unchanged(dir).map_err(fail)? {
+                    conflicts.push(conflict());
+                    continue;
+                }
                 dir.rename(tmp, name).map_err(fail)?;
             }
         }
         hook(Point::RecoverSync { path: &c.path }).map_err(fail)?;
         dir.sync().map_err(fail)?;
     }
+    unexpected.extend(conflicts);
     Ok(unexpected)
 }
 
