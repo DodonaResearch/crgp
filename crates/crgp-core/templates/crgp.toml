@@ -15,6 +15,10 @@ max_file_bytes = 1048576
 max_amendment_bytes = 4194304
 max_files = 10000
 max_waiting_proposals = 20
+max_context_bytes = 67108864
+max_search_results = 200
+max_route_results = 20
+mcp_concurrency = 2
 
 [text]
 banned_chars = []

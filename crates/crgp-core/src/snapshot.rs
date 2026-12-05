@@ -55,6 +55,7 @@ struct Walker<'a> {
     state: Option<(u64, u64)>,
     state_rel: Option<String>,
     count: usize,
+    bytes: u64,
     entries: Vec<SnapEntry>,
     truncated: bool,
 }
@@ -96,10 +97,17 @@ impl Walker<'_> {
                         });
                         return Ok(());
                     }
-                    let content = dir
-                        .read_file(&entry.name, self.ctx.config.limits.max_file_bytes)
-                        .map_err(problem)
-                        .and_then(decode);
+                    let read = dir.read_file(&entry.name, self.ctx.config.limits.max_file_bytes);
+                    if let Ok(bytes) = &read {
+                        self.bytes = self.bytes.saturating_add(bytes.len() as u64);
+                        let budget = self.ctx.config.limits.max_context_bytes;
+                        if self.bytes > budget {
+                            return Err(Error::Refused(format!(
+                                "the context holds more than {budget} bytes (limits.max_context_bytes); raise the limit or split the context"
+                            )));
+                        }
+                    }
+                    let content = read.map_err(problem).and_then(decode);
                     self.entries.push(SnapEntry {
                         rel: child,
                         content,
@@ -150,6 +158,7 @@ impl Snapshot {
             state,
             state_rel: ctx.state_rel().filter(|s| !s.is_empty()),
             count: 0,
+            bytes: 0,
             entries: Vec::new(),
             truncated: false,
         };
@@ -170,6 +179,12 @@ impl Snapshot {
             missing: Vec::new(),
         };
         for rel in ctx.root_files() {
+            if ctx.walked(rel) {
+                if !snap.contains(rel) {
+                    snap.missing.push(rel.to_string());
+                }
+                continue;
+            }
             match fsx::read_guarded(root, rel, ctx.config.limits.max_file_bytes, state) {
                 Ok(bytes) => snap.entries.push(SnapEntry {
                     rel: rel.to_string(),
@@ -258,8 +273,7 @@ impl Snapshot {
         let mut count = self.file_count;
         let mut created: Vec<String> = Vec::new();
         for change in changes {
-            let is_root = root_files.contains(&change.path.as_str());
-            if !is_root {
+            if ctx.walked(&change.path) {
                 let present = self.contains(&change.path);
                 if change.after.is_some() && !present {
                     count += 1;
@@ -299,7 +313,11 @@ impl Snapshot {
         roots.sort_by_key(|e| root_files.iter().position(|r| *r == e.rel));
         let max = ctx.config.limits.max_files;
         if count > max {
-            for entry in scoped.iter_mut().filter(|e| created.contains(&e.rel)) {
+            for entry in scoped
+                .iter_mut()
+                .chain(roots.iter_mut())
+                .filter(|e| created.contains(&e.rel))
+            {
                 entry.content = Err(format!(
                     "would make the context hold {count} files, over the limit of {max}"
                 ));
@@ -381,6 +399,16 @@ mod tests {
         assert!(
             matches!(after.lookup("ops/a.md"), Lookup::Unreadable(p) if p.contains("16 byte limit"))
         );
+    }
+
+    #[test]
+    fn a_context_over_the_byte_budget_is_refused() {
+        let (dir, _ctx, root) = fixture();
+        let mut config = Config::default();
+        config.limits.max_context_bytes = 4;
+        let ctx = Context::with_config(dir.path(), config).unwrap();
+        let err = Snapshot::take_from(&ctx, &root).unwrap_err();
+        assert!(err.to_string().contains("max_context_bytes"), "{err}");
     }
 
     #[test]

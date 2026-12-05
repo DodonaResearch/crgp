@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use serde::Serialize;
 
@@ -43,6 +43,7 @@ pub struct RoutePlan {
     pub total_tokens: usize,
     pub budget: usize,
     pub over_budget: bool,
+    pub truncated: bool,
 }
 
 pub fn words(text: &str) -> Vec<String> {
@@ -79,16 +80,26 @@ pub fn stem(word: &str) -> String {
     word.to_string()
 }
 
+fn weights(fields: &[(u32, Vec<String>)]) -> HashMap<String, u32> {
+    let mut map: HashMap<String, u32> = HashMap::new();
+    for (weight, words) in fields {
+        for word in words {
+            let best = map.entry(word.clone()).or_insert(0);
+            *best = (*best).max(*weight);
+        }
+    }
+    map
+}
+
 fn score(task: &BTreeSet<String>, fields: &[(u32, Vec<String>)]) -> (u32, Vec<String>) {
+    score_map(task, &weights(fields))
+}
+
+fn score_map(task: &BTreeSet<String>, map: &HashMap<String, u32>) -> (u32, Vec<String>) {
     let mut total = 0;
     let mut matched = Vec::new();
     for word in task {
-        let best = fields
-            .iter()
-            .filter(|(_, ws)| ws.contains(word))
-            .map(|(w, _)| *w)
-            .max();
-        if let Some(w) = best {
+        if let Some(w) = map.get(word) {
             total += w;
             matched.push(word.clone());
         }
@@ -97,6 +108,7 @@ fn score(task: &BTreeSet<String>, fields: &[(u32, Vec<String>)]) -> (u32, Vec<St
 }
 
 pub fn route(ctx: &Context, task: &str, limit: usize) -> Result<RoutePlan> {
+    crate::search::check_query(task)?;
     let snap = Snapshot::take(ctx)?;
     let index = snap.text(ctx.index()).unwrap_or("");
     let index_tokens = tokens(index, ctx.config.limits.chars_per_token);
@@ -134,7 +146,9 @@ pub fn route(ctx: &Context, task: &str, limit: usize) -> Result<RoutePlan> {
         }
     }
     matches.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
-    matches.truncate(limit.max(1));
+    let shown = limit.max(1).min(ctx.config.limits.max_route_results);
+    let truncated = matches.len() > shown;
+    matches.truncate(shown);
     let total_tokens = index_tokens + matches.iter().map(|m| m.tokens).sum::<usize>();
     let budget = ctx.config.limits.task_load_tokens;
     Ok(RoutePlan {
@@ -145,6 +159,7 @@ pub fn route(ctx: &Context, task: &str, limit: usize) -> Result<RoutePlan> {
         total_tokens,
         budget,
         over_budget: total_tokens > budget,
+        truncated,
     })
 }
 

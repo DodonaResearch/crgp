@@ -56,8 +56,31 @@ fn haystack(fields: &Fields) -> Vec<&str> {
     hay
 }
 
-pub fn search(ctx: &Context, text: &str, scopes: Scopes) -> Result<Vec<Hit>> {
-    Ok(search_snapshot(&Snapshot::take(ctx)?, ctx, text, scopes))
+pub const MAX_QUERY_BYTES: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SearchResult {
+    pub hits: Vec<Hit>,
+    pub truncated: bool,
+}
+
+pub fn check_query(text: &str) -> Result<()> {
+    if text.len() > MAX_QUERY_BYTES {
+        return Err(crate::error::Error::Refused(format!(
+            "the query is {} bytes, over the {MAX_QUERY_BYTES} byte limit",
+            text.len()
+        )));
+    }
+    Ok(())
+}
+
+pub fn search(ctx: &Context, text: &str, scopes: Scopes) -> Result<SearchResult> {
+    check_query(text)?;
+    let mut hits = search_snapshot(&Snapshot::take(ctx)?, ctx, text, scopes);
+    let max = ctx.config.limits.max_search_results;
+    let truncated = hits.len() > max;
+    hits.truncate(max);
+    Ok(SearchResult { hits, truncated })
 }
 
 pub fn search_snapshot(snap: &Snapshot, ctx: &Context, text: &str, scopes: Scopes) -> Vec<Hit> {
@@ -149,7 +172,7 @@ mod tests {
     #[test]
     fn frontmatter_matches_win_over_headings() {
         let (_dir, ctx) = fixture();
-        let hits = search(&ctx, "DNS", Scopes::default()).unwrap();
+        let hits = search(&ctx, "DNS", Scopes::default()).unwrap().hits;
         assert_eq!(
             paths(&hits),
             vec![
@@ -164,11 +187,11 @@ mod tests {
     fn routes_and_repos_are_searched_case_insensitively() {
         let (_dir, ctx) = fixture();
         assert_eq!(
-            paths(&search(&ctx, "cloudFLARE", Scopes::default()).unwrap()),
+            paths(&search(&ctx, "cloudFLARE", Scopes::default()).unwrap().hits),
             vec!["ops/dns.md"]
         );
         assert_eq!(
-            paths(&search(&ctx, "shop-web", Scopes::default()).unwrap()),
+            paths(&search(&ctx, "shop-web", Scopes::default()).unwrap().hits),
             vec!["ops/projects/shop.md"]
         );
     }
@@ -191,8 +214,21 @@ mod tests {
         assert!(
             search(&ctx, "leaked", Scopes::default())
                 .unwrap()
+                .hits
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn results_and_queries_are_capped() {
+        let (dir, _ctx) = fixture();
+        let mut config = Config::default();
+        config.limits.max_search_results = 1;
+        let ctx = Context::with_config(dir.path(), config).unwrap();
+        let result = search(&ctx, "dns", Scopes::default()).unwrap();
+        assert_eq!(result.hits.len(), 1);
+        assert!(result.truncated);
+        assert!(search(&ctx, &"x".repeat(MAX_QUERY_BYTES + 1), Scopes::default()).is_err());
     }
 
     #[test]
@@ -203,18 +239,19 @@ mod tests {
             ..Scopes::default()
         };
         assert_eq!(
-            paths(&search(&ctx, "dns move", archive).unwrap()),
+            paths(&search(&ctx, "dns move", archive).unwrap().hits),
             vec!["ops/archive/2026-01-01-dns-move.md"]
         );
         assert!(
             search(&ctx, "dns move", Scopes::default())
                 .unwrap()
+                .hits
                 .is_empty()
         );
         let projects = Scopes {
             projects: true,
             ..Scopes::default()
         };
-        assert!(search(&ctx, "deploy", projects).unwrap().is_empty());
+        assert!(search(&ctx, "deploy", projects).unwrap().hits.is_empty());
     }
 }

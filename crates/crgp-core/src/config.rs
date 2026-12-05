@@ -35,6 +35,10 @@ pub struct Limits {
     pub max_amendment_bytes: u64,
     pub max_files: usize,
     pub max_waiting_proposals: usize,
+    pub max_context_bytes: u64,
+    pub max_search_results: usize,
+    pub max_route_results: usize,
+    pub mcp_concurrency: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -70,6 +74,10 @@ impl Default for Limits {
             max_amendment_bytes: 4_194_304,
             max_files: 10_000,
             max_waiting_proposals: 20,
+            max_context_bytes: 67_108_864,
+            max_search_results: 200,
+            max_route_results: 20,
+            mcp_concurrency: 2,
         }
     }
 }
@@ -390,6 +398,10 @@ impl Context {
         dirs
     }
 
+    pub fn walked(&self, rel: &str) -> bool {
+        self.scope_dirs().iter().any(|d| under(rel, d))
+    }
+
     pub fn rel_from_index(&self, rel: &str) -> String {
         let index_dir: Vec<&str> = parent_parts(&self.index);
         let target: Vec<&str> = rel.split('/').collect();
@@ -415,6 +427,10 @@ fn validate_limits(limits: &Limits) -> Result<()> {
         ("max_amendment_bytes", limits.max_amendment_bytes),
         ("max_files", limits.max_files as u64),
         ("max_waiting_proposals", limits.max_waiting_proposals as u64),
+        ("max_context_bytes", limits.max_context_bytes),
+        ("max_search_results", limits.max_search_results as u64),
+        ("max_route_results", limits.max_route_results as u64),
+        ("mcp_concurrency", limits.mcp_concurrency as u64),
     ];
     for (name, value) in positive {
         if value == 0 {
