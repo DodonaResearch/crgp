@@ -5,8 +5,8 @@ use std::os::fd::OwnedFd;
 use std::path::{Component, Path};
 
 use rustix::fs::{
-    AtFlags, CWD, FileType, FlockOperation, Mode, OFlags, flock, fstat, fsync, mkdirat, openat,
-    renameat, statat, unlinkat,
+    AtFlags, CWD, FileType, FlockOperation, Mode, OFlags, RenameFlags, flock, fstat, fsync,
+    mkdirat, openat, renameat, renameat_with, statat, unlinkat,
 };
 
 const DIR_FLAGS: OFlags = OFlags::RDONLY
@@ -35,8 +35,27 @@ pub enum ReadError {
     Symlink,
     NotRegular,
     TooLarge(u64),
+    HardLinked,
+    InsideState,
     Io(io::Error),
 }
+
+#[derive(Debug)]
+pub struct InsideState;
+
+impl std::fmt::Display for InsideState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "is inside the state folder")
+    }
+}
+
+impl std::error::Error for InsideState {}
+
+pub fn is_inside_state(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<InsideState>())
+}
+
+pub type DirId = (u64, u64);
 
 impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -47,6 +66,11 @@ impl std::fmt::Display for ReadError {
             }
             ReadError::NotRegular => write!(f, "is not a regular file"),
             ReadError::TooLarge(limit) => write!(f, "is larger than the {limit} byte limit"),
+            ReadError::HardLinked => write!(
+                f,
+                "has more than one hard link; context files must have exactly one"
+            ),
+            ReadError::InsideState => write!(f, "is inside the state folder"),
             ReadError::Io(e) => write!(f, "{e}"),
         }
     }
@@ -107,8 +131,12 @@ pub struct Dir {
 
 impl Dir {
     pub fn open_root(path: &Path) -> io::Result<Dir> {
-        let real = std::fs::canonicalize(path)?;
-        let fd = openat(CWD, &real, DIR_FLAGS, Mode::empty())?;
+        let fd = openat(
+            CWD,
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
         Ok(Dir { fd })
     }
 
@@ -258,6 +286,9 @@ impl Dir {
         if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
             return Err(ReadError::NotRegular);
         }
+        if st.st_nlink > 1 {
+            return Err(ReadError::HardLinked);
+        }
         if st.st_size as u64 > max {
             return Err(ReadError::TooLarge(max));
         }
@@ -315,6 +346,13 @@ impl Dir {
         check_name(from)?;
         check_name(to)?;
         renameat(&self.fd, from, &self.fd, to)?;
+        Ok(())
+    }
+
+    pub fn rename_noreplace(&self, from: &str, to: &str) -> io::Result<()> {
+        check_name(from)?;
+        check_name(to)?;
+        renameat_with(&self.fd, from, &self.fd, to, RenameFlags::NOREPLACE)?;
         Ok(())
     }
 
@@ -403,6 +441,43 @@ pub fn read_rel(root: &Dir, rel: &str, max: u64) -> Result<Vec<u8>, ReadError> {
     dir.read_file(&name, max)
 }
 
+pub fn open_guarded(
+    root: &Dir,
+    parts: &[&str],
+    create: bool,
+    forbidden: Option<DirId>,
+) -> io::Result<Dir> {
+    let mut dir = root.try_clone()?;
+    for part in parts.iter().filter(|p| !p.is_empty()) {
+        dir = if create {
+            dir.create_dir(part, dir_mode())?
+        } else {
+            dir.sub(part)?
+        };
+        if forbidden.is_some() && Some(dir.id()?) == forbidden {
+            return Err(io::Error::other(InsideState));
+        }
+    }
+    Ok(dir)
+}
+
+pub fn read_guarded(
+    root: &Dir,
+    rel: &str,
+    max: u64,
+    forbidden: Option<DirId>,
+) -> Result<Vec<u8>, ReadError> {
+    let (parents, name) = split(rel);
+    let dir = match open_guarded(root, &parents, false, forbidden) {
+        Ok(dir) => dir,
+        Err(e) if is_inside_state(&e) => return Err(ReadError::InsideState),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(ReadError::Missing),
+        Err(e) if e.to_string().contains("symbolic link") => return Err(ReadError::Symlink),
+        Err(e) => return Err(ReadError::Io(e)),
+    };
+    dir.read_file(name, max)
+}
+
 pub fn kind_rel(root: &Dir, rel: &str) -> Option<EntryKind> {
     let (parents, name) = split(rel);
     if name.is_empty() {
@@ -460,6 +535,36 @@ mod tests {
         );
         let names: Vec<String> = dir.entries().unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(names, vec!["a.md"]);
+    }
+
+    #[test]
+    fn hard_linked_files_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.md"), "x").unwrap();
+        std::fs::hard_link(root.path().join("a.md"), root.path().join("b.md")).unwrap();
+        let dir = Dir::open_root(root.path()).unwrap();
+        assert!(matches!(
+            dir.read_file("b.md", 10),
+            Err(ReadError::HardLinked)
+        ));
+    }
+
+    #[test]
+    fn no_replace_renames_refuse_an_existing_target() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_root(root.path()).unwrap();
+        dir.write_new("target.md", b"theirs").unwrap();
+        let staged = dir.stage(b"ours").unwrap();
+        assert!(dir.rename_noreplace(&staged, "target.md").is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("target.md")).unwrap(),
+            "theirs"
+        );
+        dir.rename_noreplace(&staged, "fresh.md").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("fresh.md")).unwrap(),
+            "ours"
+        );
     }
 
     #[test]
