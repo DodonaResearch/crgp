@@ -1207,6 +1207,7 @@ struct Staged {
     name: String,
     staged: Option<String>,
     perms: Option<fsx::Perms>,
+    target_id: Option<fsx::DirId>,
 }
 
 fn verify_live(
@@ -1244,7 +1245,24 @@ fn verify_live(
                     change.path
                 )));
             }
+            if s.dir.entry_id(&s.name)? != s.target_id || s.dir.perms(&s.name)? != s.perms {
+                return Err(io::Error::other(format!(
+                    "the identity, mode, owner or group of {} changed during the apply",
+                    change.path
+                )));
+            }
+            if let Some(problem) = s.dir.metadata_problem(&s.name)? {
+                return Err(io::Error::other(format!(
+                    "{} {problem}; crgp only replaces plain files",
+                    change.path
+                )));
+            }
         }
+    }
+    if change.after.is_some()
+        && let Some(problem) = s.dir.inherited_acl_problem()?
+    {
+        return Err(io::Error::other(format!("{}: {problem}", change.path)));
     }
     Ok(())
 }
@@ -1376,6 +1394,7 @@ pub fn apply_with_hook(
             };
             Ok(Staged {
                 dir_id: dir.id()?,
+                target_id: dir.entry_id(name)?,
                 dir,
                 parents: parents.iter().map(|p| p.to_string()).collect(),
                 name: name.to_string(),
@@ -1756,7 +1775,7 @@ fn restore(
     if !unexpected.is_empty() {
         return Ok(unexpected);
     }
-    discard_restore_staged(&plan, journal);
+    discard_restore_staged(&plan, journal)?;
     for (c, (_, _, step)) in journal.changes.iter_mut().zip(&plan) {
         c.restore_staged = matches!(step, Step::Write(_)).then(fsx::stage_name);
     }
@@ -1784,14 +1803,20 @@ fn restore(
     Ok(unexpected)
 }
 
-fn discard_restore_staged(plan: &[(Dir, String, Step)], journal: &Journal) {
+fn discard_restore_staged(plan: &[(Dir, String, Step)], journal: &Journal) -> Result<()> {
     for (c, (dir, _, _)) in journal.changes.iter().zip(plan) {
-        if let Some(tmp) = &c.restore_staged
-            && dir.remove_file(tmp).is_ok()
-        {
-            let _ = dir.sync();
+        let Some(tmp) = &c.restore_staged else {
+            continue;
+        };
+        let fail = |e: io::Error| io_err(Path::new(&c.path), e);
+        match dir.remove_file(tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(fail(e)),
         }
+        dir.sync().map_err(fail)?;
     }
+    Ok(())
 }
 
 pub fn reject(ctx: &Context, id: &str, now: &Zoned) -> Result<Proposal> {
