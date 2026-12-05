@@ -163,8 +163,12 @@ is the index plus every file it names.
 Everything a proposal supplies is treated as untrusted when it is shown to the steward.
 Every human-readable command line output that carries context or proposal text (the
 `--json` outputs are JSON for programs) escapes control
-characters and invisible Unicode format characters (including bidirectional controls,
-zero-width characters, the tag block and line separators) as `\u{...}`. `crgp review
+characters, every Unicode default-ignorable code point (including bidirectional controls,
+zero-width characters, variation selectors, Hangul fillers, the tag block and the
+reserved default-ignorable range up to U+E0FFF), the remaining format characters, line
+and paragraph separators and the blank U+2800 as `\u{...}`. An emoji variation selector
+is escaped and flagged like any other, so a proposal that adds an emoji with U+FE0F
+carries a flag. `crgp review
 show` prints a fixed header naming the proposal, the files it touches, its flags, the
 proposer's summary as an indented quote (each line prefixed with `  > `, cut at 4,000
 characters), the patch, and then the flags again. A proposal is flagged when its added
