@@ -40,6 +40,7 @@ pub struct Limits {
     pub max_route_results: usize,
     pub mcp_concurrency: usize,
     pub max_response_bytes: u64,
+    pub max_files_per_proposal: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -80,6 +81,7 @@ impl Default for Limits {
             max_route_results: 20,
             mcp_concurrency: 2,
             max_response_bytes: 8_388_608,
+            max_files_per_proposal: 1000,
         }
     }
 }
@@ -484,6 +486,10 @@ fn validate_limits(limits: &Limits) -> Result<()> {
         ("max_route_results", limits.max_route_results as u64),
         ("mcp_concurrency", limits.mcp_concurrency as u64),
         ("max_response_bytes", limits.max_response_bytes),
+        (
+            "max_files_per_proposal",
+            limits.max_files_per_proposal as u64,
+        ),
     ];
     for (name, value) in positive {
         if value == 0 {

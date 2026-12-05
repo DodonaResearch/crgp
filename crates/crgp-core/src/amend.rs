@@ -54,7 +54,8 @@ pub struct Proposal {
     pub summary: String,
     pub files: Vec<String>,
     pub patch: String,
-    pub covers_until: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covers_until: Option<f64>,
     pub added_lines: u64,
     pub removed_lines: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -311,10 +312,17 @@ fn load_from(state: &State, id: &str) -> Result<Proposal> {
 }
 
 fn list_from(state: &State) -> Result<Vec<Proposal>> {
+    Ok(scan(state)?.0)
+}
+
+pub type Unreadable = Vec<(String, String)>;
+
+fn scan(state: &State) -> Result<(Vec<Proposal>, Unreadable)> {
     let Some(proposals) = state.sub("proposals", false)? else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     let mut out = Vec::new();
+    let mut unreadable = Vec::new();
     for entry in proposals
         .entries()
         .map_err(|e| io_err(&state.proposals_dir(), e))?
@@ -325,11 +333,11 @@ fn list_from(state: &State) -> Result<Vec<Proposal>> {
         match load_from(state, &entry.name) {
             Ok(p) => out.push(p),
             Err(Error::Proposal(msg)) if msg.contains("does not exist") => {}
-            Err(e) => return Err(e),
+            Err(e) => unreadable.push((entry.name.clone(), e.to_string())),
         }
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(out)
+    Ok((out, unreadable))
 }
 
 fn save_record(state: &State, proposal: &Proposal) -> Result<()> {
@@ -390,9 +398,13 @@ impl<'a> Store<'a> {
     }
 
     pub fn list(&self) -> Result<Vec<Proposal>> {
+        Ok(self.list_report()?.0)
+    }
+
+    pub fn list_report(&self) -> Result<(Vec<Proposal>, Unreadable)> {
         match State::open(self.ctx, false)? {
-            Some(state) => list_from(&state),
-            None => Ok(Vec::new()),
+            Some(state) => scan(&state),
+            None => Ok((Vec::new(), Vec::new())),
         }
     }
 
@@ -499,6 +511,7 @@ pub fn propose_from_dir(
         return Err(Error::Proposal(format!("working copy: {rel} {problem}")));
     }
     let changes = changes_between(&snap.texts(), &work.texts());
+    check_proposal_count(ctx, changes.len())?;
     publish(ctx, &root, &snap, changes, summary, now)
 }
 
@@ -508,12 +521,14 @@ pub fn propose_replacements(
     summary: Option<&str>,
     now: &Zoned,
 ) -> Result<Proposed> {
+    check_proposal_count(ctx, replacements.len())?;
     let root = open_root(ctx)?;
     let snap = Snapshot::take_from(ctx, &root)?;
     let mut changes: Vec<FileChange> = Vec::new();
+    let mut given = std::collections::HashSet::new();
     for (path, content) in replacements {
         let rel = scoped_rel(ctx, path)?;
-        if changes.iter().any(|c| c.path == rel) {
+        if !given.insert(rel.clone()) {
             return Err(Error::Proposal(format!("{rel} is given more than once")));
         }
         let before = snap.text(&rel).map(str::to_string);
@@ -660,7 +675,7 @@ fn publish(
         summary,
         files: changes.iter().map(|c| c.path.clone()).collect(),
         patch: "00000000-0000.patch".into(),
-        covers_until: 0.0,
+        covers_until: None,
         added_lines: counts.added,
         removed_lines: counts.removed,
         notes: None,
@@ -813,7 +828,7 @@ fn default_summary(changes: &[FileChange]) -> String {
 }
 
 fn added_lines(change: &FileChange) -> Vec<String> {
-    let before: Vec<&str> = change
+    let before: std::collections::HashSet<&str> = change
         .before
         .as_deref()
         .map(|t| t.lines().collect())
@@ -855,9 +870,44 @@ fn text_flags(ctx: &Context, changes: &[FileChange]) -> Vec<String> {
         flags.push("may contain a secret value: check before applying".into());
     }
     if control {
-        flags.push("adds terminal control characters".into());
+        flags.push("adds control or invisible characters".into());
+    }
+    if changes
+        .iter()
+        .filter_map(|c| c.after.as_deref())
+        .any(|text| {
+            crate::frontmatter::parse_lenient(text)
+                .0
+                .values()
+                .any(hidden_in_value)
+        })
+    {
+        flags.push(
+            "frontmatter holds control or invisible characters once its JSON is decoded".into(),
+        );
     }
     flags
+}
+
+fn hidden_in_value(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => crate::text::has_hidden(s) || s.contains('\n'),
+        serde_json::Value::Array(items) => items.iter().any(hidden_in_value),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| crate::text::has_hidden(k) || hidden_in_value(v)),
+        _ => false,
+    }
+}
+
+fn check_proposal_count(ctx: &Context, count: usize) -> Result<()> {
+    let max = ctx.config.limits.max_files_per_proposal;
+    if count > max {
+        return Err(Error::Refused(format!(
+            "the proposal names {count} files, over limits.max_files_per_proposal ({max})"
+        )));
+    }
+    Ok(())
 }
 
 fn summary_markdown(proposal: &Proposal, report: &Report) -> String {

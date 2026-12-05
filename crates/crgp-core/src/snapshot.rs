@@ -26,6 +26,7 @@ pub struct Snapshot {
     pub missing: Vec<String>,
     pub file_count: usize,
     pub byte_count: u64,
+    pub root_conflicts: Vec<String>,
 }
 
 fn over_budget(ctx: &Context) -> Error {
@@ -179,7 +180,18 @@ impl Snapshot {
             }
         }
         let mut bytes = walker.bytes;
+        let root_conflicts: Vec<String> = root
+            .entries()
+            .map_err(|e| Error::Io {
+                path: ctx.root.clone(),
+                source: e,
+            })?
+            .into_iter()
+            .map(|e| e.name)
+            .filter(|name| name.contains(".conflict-"))
+            .collect();
         let mut snap = Snapshot {
+            root_conflicts,
             byte_count: 0,
             file_count: walker.count.min(ctx.config.limits.max_files),
             entries: walker.entries,
@@ -273,77 +285,98 @@ impl Snapshot {
     }
 
     pub fn with_changes(&self, ctx: &Context, changes: &[FileChange]) -> Snapshot {
-        let mut scoped: Vec<SnapEntry> = Vec::new();
-        let mut roots: Vec<SnapEntry> = Vec::new();
+        use std::collections::{HashMap, HashSet};
         let root_files = ctx.root_files();
-        for e in &self.entries {
-            if root_files.contains(&e.rel.as_str()) {
-                roots.push(e.clone());
+        let by_path: HashMap<&str, &SnapEntry> =
+            self.entries.iter().map(|e| (e.rel.as_str(), e)).collect();
+        let changed: HashMap<&str, &FileChange> =
+            changes.iter().map(|c| (c.path.as_str(), c)).collect();
+        let max_bytes = ctx.config.limits.max_file_bytes;
+        let content_of = |after: &str| {
+            if after.len() as u64 > max_bytes {
+                Err(problem(ReadError::TooLarge(max_bytes)))
             } else {
-                scoped.push(e.clone());
+                Ok(after.to_string())
             }
-        }
-        let mut missing = self.missing.clone();
+        };
         let mut count = self.file_count;
         let mut bytes = self.byte_count;
-        let mut created: Vec<String> = Vec::new();
+        let mut created: HashSet<&str> = HashSet::new();
         for change in changes {
-            if let Some(before) = self.text(&change.path) {
+            let previous = by_path.get(change.path.as_str());
+            if let Some(Ok(before)) = previous.map(|e| &e.content) {
                 bytes = bytes.saturating_sub(before.len() as u64);
             }
             if let Some(after) = &change.after {
                 bytes = bytes.saturating_add(after.len() as u64);
             }
             if ctx.walked(&change.path) {
-                let present = self.contains(&change.path);
-                if change.after.is_some() && !present {
+                if change.after.is_some() && previous.is_none() {
                     count += 1;
-                    created.push(change.path.clone());
-                } else if change.after.is_none() && present {
+                    created.insert(change.path.as_str());
+                } else if change.after.is_none() && previous.is_some() {
                     count = count.saturating_sub(1);
                 }
             }
-            let target = if root_files.contains(&change.path.as_str()) {
-                &mut roots
-            } else {
-                &mut scoped
+        }
+        let mut scoped: Vec<SnapEntry> = Vec::new();
+        let mut roots: Vec<SnapEntry> = Vec::new();
+        for e in &self.entries {
+            let entry = match changed.get(e.rel.as_str()) {
+                Some(change) => match &change.after {
+                    Some(after) => SnapEntry {
+                        rel: e.rel.clone(),
+                        content: content_of(after),
+                    },
+                    None => continue,
+                },
+                None => e.clone(),
             };
-            target.retain(|e| e.rel != change.path);
+            if root_files.contains(&entry.rel.as_str()) {
+                roots.push(entry);
+            } else {
+                scoped.push(entry);
+            }
+        }
+        for change in changes {
+            if by_path.contains_key(change.path.as_str()) {
+                continue;
+            }
             if let Some(after) = &change.after {
-                let max = ctx.config.limits.max_file_bytes;
-                let content = if after.len() as u64 > max {
-                    Err(problem(ReadError::TooLarge(max)))
-                } else {
-                    Ok(after.clone())
-                };
-                target.push(SnapEntry {
+                let entry = SnapEntry {
                     rel: change.path.clone(),
-                    content,
-                });
-                missing.retain(|m| m != &change.path);
-            } else if root_files.contains(&change.path.as_str()) {
+                    content: content_of(after),
+                };
+                if root_files.contains(&entry.rel.as_str()) {
+                    roots.push(entry);
+                } else {
+                    scoped.push(entry);
+                }
+            }
+        }
+        let mut missing: Vec<String> = self
+            .missing
+            .iter()
+            .filter(|m| !changed.get(m.as_str()).is_some_and(|c| c.after.is_some()))
+            .cloned()
+            .collect();
+        for change in changes {
+            if change.after.is_none()
+                && root_files.contains(&change.path.as_str())
+                && !missing.contains(&change.path)
+            {
                 missing.push(change.path.clone());
             }
         }
-        scoped.sort_by(|a, b| {
-            a.rel
-                .split('/')
-                .collect::<Vec<_>>()
-                .cmp(&b.rel.split('/').collect::<Vec<_>>())
-        });
+        scoped.sort_by(|a, b| a.rel.split('/').cmp(b.rel.split('/')));
         roots.sort_by_key(|e| root_files.iter().position(|r| *r == e.rel));
         let budget = ctx.config.limits.max_context_bytes;
         if bytes > budget {
-            let changed: Vec<&str> = changes
-                .iter()
-                .filter(|c| c.after.is_some())
-                .map(|c| c.path.as_str())
-                .collect();
-            for entry in scoped
-                .iter_mut()
-                .chain(roots.iter_mut())
-                .filter(|e| changed.contains(&e.rel.as_str()))
-            {
+            for entry in scoped.iter_mut().chain(roots.iter_mut()).filter(|e| {
+                changed
+                    .get(e.rel.as_str())
+                    .is_some_and(|c| c.after.is_some())
+            }) {
                 entry.content = Err(format!(
                     "would make the context hold {bytes} bytes, over limits.max_context_bytes ({budget})"
                 ));
@@ -354,7 +387,7 @@ impl Snapshot {
             for entry in scoped
                 .iter_mut()
                 .chain(roots.iter_mut())
-                .filter(|e| created.contains(&e.rel))
+                .filter(|e| created.contains(e.rel.as_str()))
             {
                 entry.content = Err(format!(
                     "would make the context hold {count} files, over the limit of {max}"
@@ -367,6 +400,7 @@ impl Snapshot {
             missing,
             file_count: count,
             byte_count: bytes,
+            root_conflicts: self.root_conflicts.clone(),
         }
     }
 }

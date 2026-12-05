@@ -20,6 +20,7 @@ max_search_results = 200
 max_route_results = 20
 mcp_concurrency = 2
 max_response_bytes = 8388608
+max_files_per_proposal = 1000
 
 [text]
 banned_chars = []
