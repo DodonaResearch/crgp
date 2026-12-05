@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://xowx.org/crgp/schema/2026-12-05/frontmatter.schema.json",
+  "$id": "https://dodonaresearch.com/crgp/schema/2026-12-05/frontmatter.schema.json",
   "title": "CRGP frontmatter",
   "description": "The object formed by parsing the frontmatter block of a topic, project, readme or archive file, one key and one JSON value per line.",
   "type": "object",

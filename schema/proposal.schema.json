@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://xowx.org/crgp/schema/2026-12-05/proposal.schema.json",
+  "$id": "https://dodonaresearch.com/crgp/schema/2026-12-05/proposal.schema.json",
   "title": "CRGP proposal record",
   "description": "The record that accompanies every proposed change to a CRGP context.",
   "type": "object",
