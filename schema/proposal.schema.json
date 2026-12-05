@@ -4,22 +4,26 @@
   "title": "CRGP proposal record",
   "description": "The record that accompanies every proposed change to a CRGP context.",
   "type": "object",
-  "required": ["id", "date", "host", "status", "summary", "files", "patch", "covers_until", "added_lines", "removed_lines"],
+  "required": ["id", "date", "host", "status", "summary", "files", "patch", "added_lines", "removed_lines"],
   "properties": {
     "id": {
       "type": "string",
-      "description": "Unique within the context. RECOMMENDED form: YYYYMMDD-HHMM.",
+      "description": "Unique among the proposals of one context, in the form YYYYMMDD-HHMM.",
       "pattern": "^[0-9]{8}-[0-9]{4}$"
     },
     "date": { "type": "string", "format": "date-time", "description": "When the proposal was made." },
-    "host": { "type": "string", "description": "The node that made the proposal." },
+    "host": { "type": "string", "description": "The node that made the proposal. Self-reported." },
     "status": {
       "type": "string",
       "enum": ["proposed", "applied", "rejected", "superseded"],
-      "description": "Only a steward may set applied or rejected."
+      "description": "Only a steward may set applied or rejected. Only a steward-side sweep may set superseded."
     },
     "decided": { "type": "string", "format": "date-time", "description": "When the status last changed from proposed." },
-    "summary": { "type": "string", "description": "Plain-language summary of the change, naming every removal." },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Plain-language summary of the change, naming every removal."
+    },
     "files": {
       "type": "array",
       "items": { "type": "string" },
@@ -29,16 +33,16 @@
     "patch": { "type": "string", "description": "File name of the unified diff, beside this record." },
     "covers_until": {
       "type": "number",
-      "description": "Unix timestamp of the newest captured note the proposal considered. Applied and rejected mark notes up to this time as handled; superseded does not."
+      "description": "Optional, filled by capture. Unix timestamp of the newest captured note the proposal considered. Applied and rejected mark notes up to this time as handled; superseded does not."
     },
     "added_lines": { "type": "integer", "minimum": 0 },
     "removed_lines": { "type": "integer", "minimum": 0 },
-    "notes": { "type": "integer", "minimum": 0, "description": "Number of captured notes considered." },
-    "drift": { "type": "integer", "minimum": 0, "description": "Number of observed differences between the estate and the context." },
+    "notes": { "type": "integer", "minimum": 0, "description": "Optional, filled by capture. Number of captured notes considered." },
+    "drift": { "type": "integer", "minimum": 0, "description": "Optional, filled by capture. Number of observed differences between the estate and the context." },
     "flags": {
       "type": "array",
       "items": { "type": "string" },
-      "description": "Warnings for the steward, such as a patch that touches the index heavily."
+      "description": "Warnings for the steward, such as a result that fails validation or another proposal already waiting."
     }
   },
   "additionalProperties": false
