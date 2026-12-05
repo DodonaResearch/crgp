@@ -114,6 +114,7 @@ pub struct Context {
     handle: Option<Arc<Dir>>,
     state: StateLocation,
     state_handle: Arc<Mutex<Option<Arc<Dir>>>>,
+    label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,6 +218,7 @@ impl Context {
             handle,
             state,
             state_handle: Arc::new(Mutex::new(None)),
+            label: crate::fsx::SELINUX_LABEL.to_string(),
         };
         if let StateLocation::Outside(path) = &ctx.state
             && let Ok(dir) = Dir::open_absolute(path, false)
@@ -277,6 +279,15 @@ impl Context {
 
     pub fn resolved_root(&self) -> &Path {
         &self.resolved_root
+    }
+
+    pub fn label_attribute(&self) -> &str {
+        &self.label
+    }
+
+    pub fn with_label_attribute(mut self, name: &str) -> Context {
+        self.label = name.to_string();
+        self
     }
 
     pub fn external_state(&self, create: bool) -> std::io::Result<Option<Dir>> {

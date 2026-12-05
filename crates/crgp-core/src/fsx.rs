@@ -11,7 +11,45 @@ use rustix::fs::{
 };
 use std::os::fd::AsFd;
 
-const IGNORED_XATTRS: &[&str] = &["security.selinux", "com.apple.provenance"];
+const IGNORED_XATTRS: &[&str] = &["com.apple.provenance"];
+
+pub const SELINUX_LABEL: &str = "security.selinux";
+
+fn missing_attribute(e: rustix::io::Errno) -> bool {
+    #[cfg(target_os = "linux")]
+    let missing = rustix::io::Errno::NODATA;
+    #[cfg(not(target_os = "linux"))]
+    let missing = rustix::io::Errno::NOATTR;
+    e == missing || e == rustix::io::Errno::NOTSUP || e == rustix::io::Errno::OPNOTSUPP
+}
+
+pub fn read_label<Fd: AsFd>(fd: Fd, label: &str) -> io::Result<Option<Vec<u8>>> {
+    let size = match rustix::fs::fgetxattr_query(&fd, label) {
+        Ok(n) => n,
+        Err(e) if missing_attribute(e) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut buf = vec![0u8; size.saturating_add(64)];
+    match rustix::fs::fgetxattr(&fd, label, &mut buf[..]) {
+        Ok(n) => {
+            buf.truncate(n);
+            Ok(Some(buf))
+        }
+        Err(e) if missing_attribute(e) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn carry_label(file: &File, label: &str, value: &[u8]) -> io::Result<()> {
+    rustix::fs::fsetxattr(file, label, value, rustix::fs::XattrFlags::empty())
+        .map_err(|e| io::Error::other(format!("could not set the {label} label: {e}")))?;
+    if read_label(file, label)?.as_deref() != Some(value) {
+        return Err(io::Error::other(format!(
+            "the staged file does not carry the original {label} label"
+        )));
+    }
+    file.sync_all()
+}
 
 pub fn xattr_names<Fd: AsFd>(fd: Fd) -> io::Result<Vec<String>> {
     let size = match flistxattr_query(&fd) {
@@ -89,7 +127,7 @@ fn has_acl<Fd: AsFd>(fd: Fd) -> io::Result<bool> {
         .any(|n| n == "system.posix_acl_access"))
 }
 
-fn security_problem<Fd: AsFd>(fd: Fd, special: bool) -> io::Result<Option<String>> {
+fn security_problem<Fd: AsFd>(fd: Fd, special: bool, label: &str) -> io::Result<Option<String>> {
     if special {
         return Ok(Some("has a setuid, setgid or sticky bit".into()));
     }
@@ -98,7 +136,7 @@ fn security_problem<Fd: AsFd>(fd: Fd, special: bool) -> io::Result<Option<String
     }
     let names: Vec<String> = xattr_names(&fd)?
         .into_iter()
-        .filter(|n| !IGNORED_XATTRS.contains(&n.as_str()))
+        .filter(|n| !IGNORED_XATTRS.contains(&n.as_str()) && n != label)
         .collect();
     if !names.is_empty() {
         return Ok(Some(format!(
@@ -511,6 +549,47 @@ impl Dir {
     }
 
     pub fn metadata_problem(&self, name: &str) -> io::Result<Option<String>> {
+        self.metadata_problem_with(name, SELINUX_LABEL)
+    }
+
+    pub fn label(&self, name: &str, label: &str) -> io::Result<Option<Vec<u8>>> {
+        check_name(name)?;
+        if self.kind(name)? != Some(EntryKind::File) {
+            return Ok(None);
+        }
+        let fd = openat(
+            &self.fd,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?;
+        read_label(&fd, label)
+    }
+
+    pub fn create_carrying(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        perms: Option<Perms>,
+        label: Option<(&str, &[u8])>,
+    ) -> io::Result<()> {
+        let Some(p) = perms else {
+            return self.write_new_with(name, bytes, None);
+        };
+        let file = self.create_private(name, bytes)?;
+        let finished = finish_perms(&file, p).and_then(|()| match label {
+            Some((attr, value)) => carry_label(&file, attr, value),
+            None => Ok(()),
+        });
+        if let Err(e) = finished {
+            drop(file);
+            self.discard_new(name);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn metadata_problem_with(&self, name: &str, label: &str) -> io::Result<Option<String>> {
         check_name(name)?;
         if self.kind(name)? != Some(EntryKind::File) {
             return Ok(None);
@@ -522,7 +601,7 @@ impl Dir {
             Mode::empty(),
         )?;
         let st = fstat(&fd)?;
-        security_problem(&fd, st.st_mode & 0o7000 != 0)
+        security_problem(&fd, st.st_mode & 0o7000 != 0, label)
     }
 
     pub fn inherited_acl_problem(&self) -> io::Result<Option<String>> {
