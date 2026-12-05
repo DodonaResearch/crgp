@@ -222,7 +222,7 @@ exits 1. Nothing in the context has changed unless the message says so.
 | `PATH differs only in case from the existing OTHER` | A new file would clash with an existing one on case-insensitive volumes | Reject; rename the new file |
 | `PATH already exists in the context but is not a readable context file` | Something unreadable (a link, a folder) is where the new file would go | Inspect the context; reject |
 | `an interrupted apply of ID left the context partly changed; run crgp review recover ...` | An earlier apply was interrupted | Run `crgp review recover` |
-| `applying ID would need a journal of N bytes, over the 1048576 byte limit recovery can read; split it into smaller proposals` | The proposal touches too many files to journal safely | Reject; propose in parts |
+| `applying this change would need a journal of N bytes, over the 1048576 byte limit recovery can read; split it into smaller proposals` | The proposal touches too many files to journal safely | Reject; propose in parts |
 | `could not stage PATH: ...; nothing was changed` | A new file could not be written beside its target | Fix the cause (permissions, disk space); apply again |
 | `applying ID failed at PATH (...); every change was rolled back` | A write failed during the commit, and the context was restored | Fix the cause; apply again |
 | `applying ID failed at PATH (...) and the rollback also failed (...); run crgp review recover to restore from BACKUP` | Both the commit and the rollback failed | Run `crgp review recover` |
