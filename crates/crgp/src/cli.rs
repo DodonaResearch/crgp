@@ -119,6 +119,8 @@ enum Review {
     Reject { id: String },
     #[command(about = "Supersede stalled proposals whose patch no longer applies")]
     Sweep,
+    #[command(about = "Recover from an interrupted apply recorded in the journal")]
+    Recover,
 }
 
 pub fn run() -> Result<ExitCode> {
@@ -369,7 +371,11 @@ fn run_propose(ctx: &Context, from: &Path, summary: Option<&str>, json: bool) ->
         anyhow::bail!("working copy {} is not a folder", from.display());
     }
     let now = now();
-    report_sweep(&amend::sweep(ctx, &now)?, true);
+    match amend::sweep(ctx, &now) {
+        Ok(swept) => report_sweep(&swept, true),
+        Err(crgp_core::Error::Refused(msg)) => eprintln!("crgp: {}", escape_terminal(&msg)),
+        Err(e) => return Err(e.into()),
+    }
     let made = amend::propose_from_dir(ctx, &from, summary, &now)?;
     let p = &made.proposal;
     if json {
@@ -417,7 +423,30 @@ fn report_sweep(swept: &amend::Sweep, to_stderr: bool) {
 
 fn run_review(ctx: &Context, action: Review) -> Result<ExitCode> {
     let now = now();
-    let swept = amend::sweep(ctx, &now)?;
+    if let Review::Recover = action {
+        let done = amend::recover(ctx, &now)?;
+        for id in &done.restored {
+            println!("Restored the files {id} had touched from its backups; it stays proposed.");
+        }
+        for id in &done.finished {
+            println!("Finished recording {id} as applied.");
+        }
+        for id in &done.discarded {
+            println!("Discarded the staged files of {id}; nothing had been changed.");
+        }
+        if done.restored.is_empty() && done.finished.is_empty() && done.discarded.is_empty() {
+            println!("Nothing to recover.");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let swept = match amend::sweep(ctx, &now) {
+        Ok(swept) => swept,
+        Err(crgp_core::Error::Refused(msg)) if !matches!(action, Review::Sweep) => {
+            println!("warning  {}", escape_terminal(&msg));
+            amend::Sweep::default()
+        }
+        Err(e) => return Err(e.into()),
+    };
     report_sweep(&swept, false);
     let store = Store::new(ctx);
     match action {
@@ -437,6 +466,7 @@ fn run_review(ctx: &Context, action: Review) -> Result<ExitCode> {
                 );
             }
         }
+        Review::Recover => {}
         Review::Sweep => {
             if swept.superseded.is_empty() && swept.skipped.is_empty() {
                 println!("No stalled proposals to supersede.");
