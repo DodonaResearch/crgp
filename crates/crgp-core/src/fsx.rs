@@ -290,7 +290,7 @@ impl Dir {
         Ok(out)
     }
 
-    pub fn read_file(&self, name: &str, max: u64) -> Result<Vec<u8>, ReadError> {
+    pub fn open_read(&self, name: &str, max: u64) -> Result<std::io::Take<File>, ReadError> {
         check_name(name).map_err(ReadError::Io)?;
         match self.kind(name).map_err(ReadError::Io)? {
             None => return Err(ReadError::Missing),
@@ -315,9 +315,12 @@ impl Dir {
         if st.st_size as u64 > max {
             return Err(ReadError::TooLarge(max));
         }
+        Ok(File::from(fd).take(max.saturating_add(1)))
+    }
+
+    pub fn read_file(&self, name: &str, max: u64) -> Result<Vec<u8>, ReadError> {
         let mut data = Vec::new();
-        File::from(fd)
-            .take(max.saturating_add(1))
+        self.open_read(name, max)?
             .read_to_end(&mut data)
             .map_err(ReadError::Io)?;
         if data.len() as u64 > max {

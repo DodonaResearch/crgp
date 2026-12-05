@@ -1441,9 +1441,15 @@ fn discard(staged: &[Staged]) {
 #[derive(Debug, Clone, Default)]
 pub struct Recovered {
     pub restored: Vec<String>,
-    pub finished: Vec<String>,
+    pub finished: Vec<(String, Status)>,
     pub discarded: Vec<String>,
     pub unresolved: Vec<(String, Vec<String>)>,
+}
+
+impl Recovered {
+    pub fn finished_ids(&self) -> Vec<String> {
+        self.finished.iter().map(|(id, _)| id.clone()).collect()
+    }
 }
 
 pub fn recover(ctx: &Context, now: &Zoned) -> Result<Recovered> {
@@ -1473,7 +1479,12 @@ pub fn recover_with_hook(
             }
             Phase::Committed | Phase::Archived | Phase::Rejected => {
                 finish_committed(&state, &journal, now, hook)?;
-                out.finished.push(journal.proposal);
+                let decision = if journal.phase == Phase::Rejected {
+                    Status::Rejected
+                } else {
+                    Status::Applied
+                };
+                out.finished.push((journal.proposal, decision));
             }
             Phase::Committing => {
                 let unexpected = restore(
@@ -1495,6 +1506,30 @@ pub fn recover_with_hook(
         }
     }
     Ok(out)
+}
+
+fn stream_hash(dir: &Dir, name: &str, max: u64) -> std::result::Result<String, ReadError> {
+    use std::io::Read;
+    let mut reader = dir.open_read(name, max)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 65_536];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader.read(&mut buffer).map_err(ReadError::Io)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > max {
+            return Err(ReadError::TooLarge(max));
+        }
+        hasher.update(&buffer[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 fn verified_backup(backups: &Dir, c: &JournalChange, max: u64) -> Result<Option<Vec<u8>>> {
@@ -1541,18 +1576,21 @@ fn restore(
         let (parents, name) = parts_of(&c.path);
         let fail = |e: io::Error| io_err(Path::new(&c.path), e);
         let dir = fsx::open_guarded(root, &parents, false, state_id).map_err(fail)?;
-        let current = match dir.kind(name).map_err(fail)? {
+        let hash = match dir.kind(name).map_err(fail)? {
             None => None,
-            Some(EntryKind::File) => Some(
-                dir.read_file(name, u64::MAX)
-                    .map_err(|e| Error::Proposal(format!("{}: {e}", c.path)))?,
-            ),
+            Some(EntryKind::File) => match stream_hash(&dir, name, max) {
+                Ok(hash) => Some(hash),
+                Err(ReadError::Io(e)) => return Err(fail(e)),
+                Err(problem) => {
+                    unexpected.push(format!("{} {problem}; left for the steward", c.path));
+                    continue;
+                }
+            },
             Some(_) => {
                 unexpected.push(format!("{} is no longer a regular file", c.path));
                 continue;
             }
         };
-        let hash = current.as_deref().map(sha256_bytes);
         let base = c.base_sha256.as_deref();
         let after = c.after_sha256.as_deref();
         match (hash.as_deref(), base, after) {
