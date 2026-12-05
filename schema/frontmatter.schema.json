@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://xowx.org/crgp/schema/2026-12-05/frontmatter.schema.json",
+  "title": "CRGP frontmatter",
+  "description": "The object formed by parsing the frontmatter block of a topic, project, readme or archive file, one key and one JSON value per line.",
+  "type": "object",
+  "required": ["title", "kind", "purpose", "last_verified"],
+  "properties": {
+    "title": {
+      "type": "string",
+      "pattern": "\\S",
+      "description": "The file's subject, as a person would name it."
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["topic", "project", "readme", "archive"],
+      "description": "The file's kind. It must match the kind its location gives it."
+    },
+    "purpose": {
+      "type": "string",
+      "pattern": "\\S",
+      "description": "One sentence saying what the file answers."
+    },
+    "routes": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 1 },
+      "description": "The words a task would use when it needs this file. Required for topic and project files, not allowed for readme and archive files."
+    },
+    "last_verified": {
+      "type": "string",
+      "format": "date",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "description": "The date the whole file was last checked against the estate. A real calendar date, not in the future."
+    },
+    "verified_note": {
+      "type": "string",
+      "pattern": "\\S",
+      "description": "Optional. What the last verification covered."
+    },
+    "repos": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Optional. Names of the repositories the file covers."
+    }
+  },
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": { "kind": { "enum": ["topic", "project"] } },
+        "required": ["kind"]
+      },
+      "then": { "required": ["routes"] }
+    },
+    {
+      "if": {
+        "properties": { "kind": { "enum": ["readme", "archive"] } },
+        "required": ["kind"]
+      },
+      "then": { "not": { "required": ["routes"] } }
+    }
+  ]
+}
