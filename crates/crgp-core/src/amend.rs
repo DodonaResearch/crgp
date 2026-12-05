@@ -442,12 +442,6 @@ fn check_sizes(ctx: &Context, changes: &[FileChange]) -> Result<()> {
 
 fn check_collisions(root: &Dir, snap: &Snapshot, changes: &[FileChange]) -> Result<()> {
     for c in changes.iter().filter(|c| c.is_create()) {
-        if snap.contains(&c.path) || fsx::kind_rel(root, &c.path).is_some() {
-            return Err(Error::Conflict(format!(
-                "{} already exists in the context but is not a readable context file",
-                c.path
-            )));
-        }
         if let Some(other) = case_collision(snap.entries.iter().map(|e| e.rel.as_str()), &c.path) {
             return Err(Error::Conflict(format!(
                 "{} differs only in case from the existing {other}",
@@ -463,6 +457,12 @@ fn check_collisions(root: &Dir, snap: &Snapshot, changes: &[FileChange]) -> Resu
                     c.path
                 )));
             }
+        }
+        if snap.contains(&c.path) || fsx::kind_rel(root, &c.path).is_some() {
+            return Err(Error::Conflict(format!(
+                "{} already exists in the context but is not a readable context file",
+                c.path
+            )));
         }
     }
     Ok(())
