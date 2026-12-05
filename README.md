@@ -156,8 +156,12 @@ A CRGP context is plain Markdown, so `crgp` refuses to replace or restore a file
 carries security metadata it cannot reproduce exactly: an access control list, any
 extended attribute (apart from `security.selinux` labels and the macOS
 `com.apple.provenance` marker, which the system sets itself), or a setuid, setgid or
-sticky bit. It also refuses to create or replace a file in a folder with a default access
-control list, which a new file would inherit. A replaced or restored file keeps its
+sticky bit. On macOS an extended access control list is detected with `acl_get_fd_np`.
+It also refuses to create or replace a file in a folder with a default access control
+list, which a new file would inherit (on macOS, any extended ACL on the folder). The same
+checks run again, together with the file's identity, mode, owner and group, immediately
+before each staged file is renamed into place, so a change made during the apply is
+detected rather than overwritten. A replaced or restored file keeps its
 original mode, owner and group: the staging file stays private to `crgp` while it is
 written, then takes the original owner and group (the apply is refused if that is not
 permitted) and mode, and is checked before it is renamed into place. The journal records
@@ -260,7 +264,10 @@ banned_chars = []
 * `max_context_bytes` caps the total size of the context read for one operation;
   `max_search_results` and `max_route_results` cap the matches returned, and the output
   says when results were cut short. Search and route queries may be at most 1 KiB.
-  `mcp_concurrency` is how many MCP requests are worked on at once.
+  `mcp_concurrency` is how many MCP requests are worked on at once, from 1 to 64. Both
+  `max_files` and `max_context_bytes` apply to the result of an apply as well as to the
+  live context, so an amendment that would cross either limit is refused before anything
+  is written.
 * `stall_days` and `freshness_days` must lie between 0 and 36,500.
 * `banned_chars` is a per-context house rule, written as code points. For example,
   `banned_chars = ["U+2013", "U+2014"]` bans en and em dashes.
@@ -278,6 +285,15 @@ banned_chars = []
   snapshot, so none of them follows a symbolic link or reads the state folder.
 * **Prompts:** `amend` (how to record a new fact as an amendment) and `prune` (find stale
   or duplicated text in the files you opened).
+
+The server bounds its work. Each request takes one permit from a pool of
+`mcp_concurrency` before it does any work. Below that, the stdio transport admits at most
+twice `mcp_concurrency` requests that have not yet had their response written: once that
+many are outstanding it stops reading new requests until a response has been written to
+stdout, so a client that reads slowly holds back its own requests and neither requests
+nor responses queue up without limit. The residual is small and fixed: rmcp still
+creates one task per admitted request, and a request that the client cancels is released
+when the cancellation arrives.
 
 There is no tool to apply or reject a proposal. `propose_amendment` writes a proposal and
 never applies it; a steward decides from the command line. That separation is the
