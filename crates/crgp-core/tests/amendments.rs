@@ -843,6 +843,7 @@ fn change(path: &str, before: Option<&str>, after: Option<&str>) -> amend::Journ
         staged: None,
         base_perms: None,
         restore_staged: None,
+        base_label: None,
     }
 }
 
@@ -1477,6 +1478,7 @@ fn a_prepared_journal_whose_cleanup_fails_stays_retryable() {
             staged: Some(".crgp-stage-abc".into()),
             base_perms: None,
             restore_staged: None,
+            base_label: None,
         }],
     };
     std::fs::create_dir_all(journal_dir(&ctx)).unwrap();
@@ -2487,4 +2489,163 @@ fn a_failed_forward_cleanup_keeps_the_journal_for_a_retry() {
         std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
         a
     );
+}
+
+const LABEL: &str = "user.crgp-label";
+
+fn read_label(path: &Path) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 256];
+    let n = rustix::fs::fgetxattr(&file, LABEL, &mut buf[..]).ok()?;
+    buf.truncate(n);
+    Some(buf)
+}
+
+fn set_label(path: &Path, value: &[u8]) -> bool {
+    let file = std::fs::File::open(path).unwrap();
+    rustix::fs::fsetxattr(&file, LABEL, value, rustix::fs::XattrFlags::empty()).is_ok()
+}
+
+#[test]
+fn a_file_label_is_carried_through_apply_rollback_and_recovery() {
+    let (_dir, plain) = scaffolded();
+    let ctx = plain.with_label_attribute(LABEL);
+    let file = ctx.root.join("ORCHESTRATE.md");
+    let value = b"system_u:object_r:crgp_doc_t:s0";
+    if !set_label(&file, value) {
+        return;
+    }
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "One.", |t| format!("{t}\nOne.\n"));
+    amend::apply(&ctx, &made.proposal.id, &now()).unwrap();
+    assert_eq!(read_label(&file).as_deref(), Some(&value[..]));
+
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Two.", |t| format!("{t}\nTwo.\n"));
+    let err = amend::apply_with_hook(&ctx, &made.proposal.id, &now(), &mut |point| {
+        if matches!(point, Point::BeforeSync { .. }) {
+            return Err(std::io::Error::other("simulated failure"));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("rolled back"), "{err}");
+    assert_eq!(read_label(&file).as_deref(), Some(&value[..]));
+
+    let id = made.proposal.id.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = amend::apply_with_hook(&ctx, &id, &now(), &mut |point| {
+            if matches!(point, Point::BeforeSync { .. }) {
+                panic!("simulated crash");
+            }
+            Ok(())
+        });
+    }));
+    assert!(crashed.is_err());
+    assert_eq!(read_label(&file).as_deref(), Some(&value[..]));
+    let done = amend::recover(&ctx, &now()).unwrap();
+    assert_eq!(done.restored, vec![id]);
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("Two."));
+    assert_eq!(read_label(&file).as_deref(), Some(&value[..]));
+}
+
+#[test]
+fn a_label_that_cannot_be_carried_refuses_the_apply() {
+    let (_dir, plain) = scaffolded();
+    let ctx = plain.with_label_attribute(LABEL);
+    let file = ctx.root.join("ORCHESTRATE.md");
+    if !set_label(&file, b"system_u:object_r:crgp_doc_t:s0") {
+        return;
+    }
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "One.", |t| format!("{t}\nOne.\n"));
+    let before = std::fs::read_to_string(&file).unwrap();
+    let err = amend::apply_with_hook(&ctx, &made.proposal.id, &now(), &mut |point| {
+        if matches!(point, Point::BeforeLabel { .. }) {
+            return Err(std::io::Error::other("simulated label failure"));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("simulated label failure"), "{err}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    assert!(staged_files(&ctx).is_empty());
+    assert!(journal_files(&ctx).is_empty());
+}
+
+fn crashed_after_both_commits(ctx: &Context) -> String {
+    let (made, _, _) = two_file_proposal(ctx);
+    let id = made.proposal.id.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = amend::apply_with_hook(ctx, &id, &now(), &mut |point| {
+            if matches!(point, Point::BeforeSync { index: 1, .. }) {
+                panic!("simulated crash");
+            }
+            Ok(())
+        });
+    }));
+    assert!(crashed.is_err());
+    id
+}
+
+#[test]
+fn a_permissions_only_edit_during_recovery_is_a_conflict() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, ctx) = scaffolded();
+    crashed_after_both_commits(&ctx);
+    let root = ctx.root.clone();
+    let done = amend::recover_with_hook(&ctx, &now(), &mut |point| {
+        if let Point::RestoreStaged {
+            path: "ORCHESTRATE.md",
+        } = point
+        {
+            std::fs::set_permissions(
+                root.join("ORCHESTRATE.md"),
+                std::fs::Permissions::from_mode(0o600),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(done.restored.is_empty());
+    assert!(
+        done.unresolved[0]
+            .1
+            .iter()
+            .any(|p| p.contains("ORCHESTRATE.md changed during recovery")),
+        "{:?}",
+        done.unresolved
+    );
+    assert_eq!(mode_of(&ctx.root.join("ORCHESTRATE.md")), 0o600);
+    assert!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md"))
+            .unwrap()
+            .contains("First change.")
+    );
+    assert_eq!(journal_files(&ctx).len(), 1);
+}
+
+#[test]
+fn a_replaced_restore_copy_during_recovery_is_a_conflict() {
+    let (_dir, ctx) = scaffolded();
+    crashed_after_both_commits(&ctx);
+    let root = ctx.root.clone();
+    let done = amend::recover_with_hook(&ctx, &now(), &mut |point| {
+        if let Point::RestoreStaged {
+            path: "ORCHESTRATE.md",
+        } = point
+        {
+            for staged in stage_files_in(&root) {
+                std::fs::remove_file(&staged)?;
+                std::fs::write(&staged, "swapped in by someone else\n")?;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(done.restored.is_empty());
+    assert!(!done.unresolved.is_empty());
+    assert!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md"))
+            .unwrap()
+            .contains("First change.")
+    );
+    assert_eq!(journal_files(&ctx).len(), 1);
 }

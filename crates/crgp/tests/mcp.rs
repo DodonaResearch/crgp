@@ -443,3 +443,120 @@ async fn an_oversized_response_is_refused_with_an_error() {
     assert!(err.to_string().contains("max_response_bytes"), "{err}");
     client.cancel().await.unwrap();
 }
+
+#[test]
+fn a_duplicate_outstanding_request_id_is_refused_without_losing_the_first() {
+    use std::io::{BufRead, BufReader, Write};
+    let dir = init_with_concurrency(1);
+    for n in 0..3000 {
+        std::fs::write(
+            dir.path().join(format!("ops/archive/2026-01-01-n{n}.md")),
+            "---\ntitle: \"N\"\nkind: \"archive\"\npurpose: \"N.\"\nlast_verified: \"2026-01-01\"\n---\n\nN.\n",
+        )
+        .unwrap();
+    }
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_crgp"))
+        .arg("--root")
+        .arg(dir.path())
+        .arg("serve")
+        .env_remove("CRGP_ROOT")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut out = String::new();
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"dup\",\"version\":\"1\"}}}\n");
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"audit\",\"arguments\":{}}}\n");
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"text\":\"rollback\"}}}\n");
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"text\":\"rollback\"}}}\n");
+    stdin.write_all(out.as_bytes()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut five = Vec::new();
+    let mut six = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while (five.len() < 2 || !six) && std::time::Instant::now() < deadline {
+        let Ok(line) = rx.recv_timeout(std::time::Duration::from_secs(5)) else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(&line).unwrap();
+        match value["id"].as_i64() {
+            Some(5) => five.push(value),
+            Some(6) => six = true,
+            _ => {}
+        }
+    }
+    assert!(six, "the next request is still answered");
+    assert_eq!(five.len(), 2, "{five:?}");
+    let errors: Vec<&Value> = five.iter().filter(|v| v.get("error").is_some()).collect();
+    let results: Vec<&Value> = five.iter().filter(|v| v.get("result").is_some()).collect();
+    assert_eq!(errors.len(), 1, "{five:?}");
+    assert_eq!(results.len(), 1, "{five:?}");
+    assert!(
+        errors[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("already in use")
+    );
+    assert!(
+        results[0]["result"].to_string().contains("measures"),
+        "{}",
+        results[0]
+    );
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[tokio::test]
+async fn a_pathological_proposal_does_not_hold_up_other_requests() {
+    let dir = init_with_concurrency(2);
+    let base: String = (0..30_000).map(|n| format!("- a{n}\n")).collect();
+    std::fs::write(dir.path().join("ops/archive/2026-01-02-big.md"), {
+        format!("---\ntitle: \"Big\"\nkind: \"archive\"\npurpose: \"Big.\"\nlast_verified: \"2026-01-02\"\n---\n\n{base}")
+    })
+    .unwrap();
+    let client = client_for(dir.path()).await;
+    let replacement: String = (0..30_000).map(|n| format!("- b{n}\n")).collect();
+    let content = format!(
+        "---\ntitle: \"Big\"\nkind: \"archive\"\npurpose: \"Big.\"\nlast_verified: \"2026-01-02\"\n---\n\n{replacement}"
+    );
+    let propose = client.call_tool(
+        CallToolRequestParams::new("propose_amendment").with_arguments(args(json!({
+            "files": [{"path": "ops/archive/2026-01-02-big.md", "content": content}],
+            "summary": "Replace every line."
+        }))),
+    );
+    let search = async {
+        let started = std::time::Instant::now();
+        let found = client
+            .call_tool(
+                CallToolRequestParams::new("search")
+                    .with_arguments(args(json!({"text": "rollback"}))),
+            )
+            .await
+            .unwrap();
+        (started.elapsed(), found)
+    };
+    let (proposed, (waited, found)) =
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::join!(propose, search)
+        })
+        .await
+        .expect("both requests finish within the bound");
+    assert_ne!(proposed.unwrap().is_error, Some(true));
+    assert_ne!(found.is_error, Some(true));
+    assert!(waited < std::time::Duration::from_secs(20), "{waited:?}");
+    client.cancel().await.unwrap();
+}
