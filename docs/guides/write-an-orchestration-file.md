@@ -120,7 +120,7 @@ sequenceDiagram
     participant Worker as Worker agent
     participant Repo as Working tree
     Eng->>Lead: "Add rate limiting to the search endpoint"
-    Lead->>Lead: plan; read AGENTS.md and the routed topic files
+    Lead->>Lead: plan, read AGENTS.md and the routed topic files
     Lead->>Worker: brief: goal, files, ruled out, definition of done
     Worker->>Repo: edits on one branch
     Worker-->>Lead: report: changed, not finished, open questions

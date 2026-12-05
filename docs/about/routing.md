@@ -132,7 +132,7 @@ crgp check: 0 error(s), 0 warning(s)
 
 When a row goes over budget, the usual fixes are to split the heaviest file by
 subtopic, move dated material to the archive, or point the row at fewer files.
-See [Audit](audit.md#task-load).
+See [Audit](audit.md#task-load-largest).
 
 The index itself is part of every task load, which is why it has its own line
 limit (150 by default). Keep it to routing and a short orientation.

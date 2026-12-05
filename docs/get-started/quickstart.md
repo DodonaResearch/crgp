@@ -146,7 +146,7 @@ $ crgp review
 
 Read the summary and the patch:
 
-```console
+```text
 $ crgp review show 20261205-2212
 Proposal 20261205-2212 (proposed, 2026-12-05T22:12:38+00:00, from laptop, +1 -0 lines, ops/deployment.md)
 

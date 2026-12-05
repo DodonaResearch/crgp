@@ -73,10 +73,10 @@ sequenceDiagram
     Agent->>MCP: read_file("ops/deployment.md")
     MCP-->>Agent: the rollback procedure
     Agent->>Eng: rolls back, following the procedure
-    Note over Agent: The procedure said "about two minutes";<br/>it took ten because of a cold cache.
+    Note over Agent: The procedure said about two minutes,<br/>it took ten because of a cold cache.
     Agent->>MCP: propose_amendment(ops/deployment.md, summary)
     MCP-->>Agent: proposal 20261205-1410, status proposed
-    Agent->>Eng: done; one amendment waiting for review
+    Agent->>Eng: done, with one amendment waiting for review
     Steward->>Steward: crgp review show 20261205-1410
     Steward->>Steward: crgp review apply 20261205-1410
 ```

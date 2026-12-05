@@ -58,7 +58,7 @@ decision an earlier command left half recorded.
 
 ## crgp review show
 
-```console
+```text
 $ crgp review show 20261205-2211
 Proposal 20261205-2211 (proposed, 2026-12-05T22:10:48+00:00, from laptop, +13 -0 lines, ops/monitoring.md)
 WARNING: fails check with 1 error(s): review will refuse it
