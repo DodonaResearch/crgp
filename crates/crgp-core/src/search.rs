@@ -1,11 +1,9 @@
-use std::path::Path;
-
 use serde::Serialize;
 
 use crate::config::Context;
 use crate::error::Result;
 use crate::frontmatter::{self, Fields};
-use crate::model::read_lossy;
+use crate::snapshot::Snapshot;
 use crate::text::split_lines;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -35,18 +33,17 @@ pub struct Hit {
     pub heading: Option<String>,
 }
 
-fn markdown_in(root: &Path, dir: &str) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter(|e| e.path().is_file())
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.ends_with(".md"))
-        .collect();
-    names.sort();
-    names.into_iter().map(|n| format!("{dir}/{n}")).collect()
+fn markdown_in<'a>(snap: &'a Snapshot, dir: &str) -> Vec<(&'a str, &'a str)> {
+    snap.entries
+        .iter()
+        .filter(|e| {
+            e.rel.ends_with(".md")
+                && e.rel
+                    .rsplit_once('/')
+                    .is_some_and(|(parent, _)| parent == dir)
+        })
+        .filter_map(|e| e.content.as_deref().ok().map(|t| (e.rel.as_str(), t)))
+        .collect()
 }
 
 fn haystack(fields: &Fields) -> Vec<&str> {
@@ -60,28 +57,31 @@ fn haystack(fields: &Fields) -> Vec<&str> {
 }
 
 pub fn search(ctx: &Context, text: &str, scopes: Scopes) -> Result<Vec<Hit>> {
+    Ok(search_snapshot(&Snapshot::take(ctx)?, ctx, text, scopes))
+}
+
+pub fn search_snapshot(snap: &Snapshot, ctx: &Context, text: &str, scopes: Scopes) -> Vec<Hit> {
     let needle = text.to_lowercase();
     let scopes = scopes.or_default();
-    let mut paths = Vec::new();
+    let mut files = Vec::new();
     if scopes.topics {
-        paths.extend(markdown_in(&ctx.root, ctx.topics_dir()));
+        files.extend(markdown_in(snap, ctx.topics_dir()));
     }
     if scopes.projects {
-        paths.extend(markdown_in(&ctx.root, ctx.projects_dir()));
+        files.extend(markdown_in(snap, ctx.projects_dir()));
     }
     if scopes.archive {
-        paths.extend(markdown_in(&ctx.root, ctx.archive_dir()));
+        files.extend(markdown_in(snap, ctx.archive_dir()));
     }
     let mut hits = Vec::new();
-    for rel in paths {
-        let content = read_lossy(&ctx.root.join(&rel))?;
-        let (fields, body) = frontmatter::parse_lenient(&content);
+    for (rel, content) in files {
+        let (fields, body) = frontmatter::parse_lenient(content);
         if haystack(&fields)
             .iter()
             .any(|h| h.to_lowercase().contains(&needle))
         {
             hits.push(Hit {
-                path: rel,
+                path: rel.to_string(),
                 heading: None,
             });
             continue;
@@ -89,19 +89,20 @@ pub fn search(ctx: &Context, text: &str, scopes: Scopes) -> Result<Vec<Hit>> {
         for line in split_lines(body) {
             if line.starts_with('#') && line.to_lowercase().contains(&needle) {
                 hits.push(Hit {
-                    path: rel.clone(),
+                    path: rel.to_string(),
                     heading: Some(line.trim_start_matches('#').trim().to_string()),
                 });
             }
         }
     }
-    Ok(hits)
+    hits
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Config;
+    use std::path::Path;
 
     fn write(root: &Path, rel: &str, text: &str) {
         let path = root.join(rel);
@@ -169,6 +170,28 @@ mod tests {
         assert_eq!(
             paths(&search(&ctx, "shop-web", Scopes::default()).unwrap()),
             vec!["ops/projects/shop.md"]
+        );
+    }
+
+    #[test]
+    fn symlinked_files_are_never_searched() {
+        let (dir, ctx) = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(
+            outside.path().join("leak.md"),
+            "---\ntitle: \"LEAKED\"\n---\n# LEAKED\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("leak.md"),
+            dir.path().join("ops/leak.md"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("ops/projects/linked")).unwrap();
+        assert!(
+            search(&ctx, "leaked", Scopes::default())
+                .unwrap()
+                .is_empty()
         );
     }
 

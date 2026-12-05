@@ -1,16 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
+use std::collections::BTreeSet;
 
-use regex::Regex;
 use serde::Serialize;
 
+use crate::check::routing_of;
 use crate::config::Context;
 use crate::error::Result;
-use crate::model::{ContextFile, Kind, context_files, read_lossy};
+use crate::model::{ContextFile, Kind, describe_snapshot};
+use crate::snapshot::Snapshot;
 use crate::text::tokens;
-
-static LINK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[([^\]]*)\]\(([^)\s]+)\)").expect("link pattern"));
 
 const STOP_WORDS: &[&str] = &[
     "a", "about", "after", "all", "an", "and", "any", "are", "as", "at", "be", "before", "by",
@@ -82,35 +79,6 @@ pub fn stem(word: &str) -> String {
     word.to_string()
 }
 
-fn routing_rows(ctx: &Context, index: &str) -> BTreeMap<String, String> {
-    let mut rows: BTreeMap<String, String> = BTreeMap::new();
-    let index_dir = std::path::Path::new(ctx.index())
-        .parent()
-        .map(crate::model::rel_string)
-        .unwrap_or_default();
-    for line in index.lines().filter(|l| l.starts_with('|')) {
-        let first_cell = line
-            .trim_matches('|')
-            .split('|')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        for cap in LINK.captures_iter(line) {
-            let target = cap[2].split('#').next().unwrap_or("");
-            let joined = if index_dir.is_empty() {
-                target.to_string()
-            } else {
-                format!("{index_dir}/{target}")
-            };
-            let rel =
-                crate::model::rel_string(&crate::check::normalise(std::path::Path::new(&joined)));
-            rows.entry(rel).or_insert_with(|| first_cell.clone());
-        }
-    }
-    rows
-}
-
 fn score(task: &BTreeSet<String>, fields: &[(u32, Vec<String>)]) -> (u32, Vec<String>) {
     let mut total = 0;
     let mut matched = Vec::new();
@@ -129,22 +97,18 @@ fn score(task: &BTreeSet<String>, fields: &[(u32, Vec<String>)]) -> (u32, Vec<St
 }
 
 pub fn route(ctx: &Context, task: &str, limit: usize) -> Result<RoutePlan> {
-    let index_path = ctx.root.join(ctx.index());
-    let index = if index_path.is_file() {
-        read_lossy(&index_path)?
-    } else {
-        String::new()
-    };
-    let index_tokens = tokens(&index, ctx.config.limits.chars_per_token);
-    let rows = routing_rows(ctx, &index);
+    let snap = Snapshot::take(ctx)?;
+    let index = snap.text(ctx.index()).unwrap_or("");
+    let index_tokens = tokens(index, ctx.config.limits.chars_per_token);
+    let routing = routing_of(ctx, &snap);
     let task_words: BTreeSet<String> = words(task).into_iter().collect();
-    let candidates: Vec<ContextFile> = context_files(ctx)?
+    let candidates: Vec<ContextFile> = describe_snapshot(ctx, &snap)
         .into_iter()
         .filter(|f| matches!(f.kind, Kind::Topic | Kind::Project | Kind::Readme))
         .collect();
     let mut matches: Vec<Match> = Vec::new();
     for file in candidates {
-        let row = rows.get(&file.path).cloned();
+        let row = routing.row_for(&file.path).map(|r| r.task.clone());
         let name = std::path::Path::new(&file.path)
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())

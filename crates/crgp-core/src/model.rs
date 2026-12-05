@@ -1,12 +1,13 @@
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Serialize;
-use walkdir::WalkDir;
 
 use crate::config::Context;
-use crate::error::{Result, io_at};
+use crate::error::{Error, Result};
 use crate::frontmatter::{self, Fields};
+use crate::fsx::{self, ReadError};
+use crate::paths::scoped_rel;
+use crate::snapshot::{Snapshot, open_root};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -55,47 +56,6 @@ pub(crate) fn rel_string(path: &Path) -> String {
         .join("/")
 }
 
-pub(crate) fn walk_scope(ctx: &Context, root: &Path) -> Vec<(String, PathBuf)> {
-    let state = ctx.state_dir();
-    let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
-    for dir in ctx.scope_dirs() {
-        let base = root.join(dir);
-        if !base.is_dir() {
-            continue;
-        }
-        for entry in WalkDir::new(&base)
-            .follow_links(false)
-            .into_iter()
-            .flatten()
-        {
-            let path = entry.path();
-            if path.starts_with(&state) || path.is_dir() || !path.exists() {
-                continue;
-            }
-            let Ok(rel) = path.strip_prefix(root) else {
-                continue;
-            };
-            seen.insert(
-                rel.components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect(),
-            );
-        }
-    }
-    seen.into_iter()
-        .map(|parts| {
-            let rel = parts.join("/");
-            let path = root.join(&rel);
-            (rel, path)
-        })
-        .collect()
-}
-
-pub fn read_lossy(path: &Path) -> Result<String> {
-    let bytes = std::fs::read(path).map_err(io_at(path))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
 pub fn describe(ctx: &Context, rel: &str, kind: Kind, text: &str) -> ContextFile {
     let fields: Fields = if kind.has_frontmatter() {
         frontmatter::parse_lenient(text).0
@@ -129,22 +89,37 @@ fn first_heading(text: &str) -> Option<String> {
         .map(|l| l.trim_start_matches('#').trim().to_string())
 }
 
-pub fn context_files(ctx: &Context) -> Result<Vec<ContextFile>> {
-    let mut out = Vec::new();
-    for rel in ctx.root_files() {
-        let path = ctx.root.join(rel);
-        if path.is_file() {
-            let kind = ctx.kind_of(rel).unwrap_or(Kind::Index);
-            out.push(describe(ctx, rel, kind, &read_lossy(&path)?));
+pub fn describe_snapshot(ctx: &Context, snap: &Snapshot) -> Vec<ContextFile> {
+    let mut out: Vec<ContextFile> = Vec::new();
+    let roots = ctx.root_files();
+    for rel in &roots {
+        if let (Some(text), Some(kind)) = (snap.text(rel), ctx.kind_of(rel)) {
+            out.push(describe(ctx, rel, kind, text));
         }
     }
-    for (rel, path) in walk_scope(ctx, &ctx.root) {
-        if !rel.ends_with(".md") || rel.contains(".conflict-") {
+    for (rel, kind, text) in snap.files_of(ctx) {
+        if roots.contains(&rel) || !rel.ends_with(".md") || rel.contains(".conflict-") {
             continue;
         }
-        if let Some(kind) = ctx.kind_of(&rel) {
-            out.push(describe(ctx, &rel, kind, &read_lossy(&path)?));
-        }
+        out.push(describe(ctx, rel, kind, text));
     }
-    Ok(out)
+    out
+}
+
+pub fn context_files(ctx: &Context) -> Result<Vec<ContextFile>> {
+    Ok(describe_snapshot(ctx, &Snapshot::take(ctx)?))
+}
+
+pub fn read_context_file(ctx: &Context, rel: &str) -> Result<String> {
+    let clean = scoped_rel(ctx, rel)?;
+    let root = open_root(ctx)?;
+    match fsx::read_rel(&root, &clean, ctx.config.limits.max_file_bytes) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map_err(|_| Error::Path(format!("{clean:?} is not valid UTF-8"))),
+        Err(ReadError::Io(e)) => Err(Error::Io {
+            path: ctx.root.join(&clean),
+            source: e,
+        }),
+        Err(e) => Err(Error::Path(format!("{clean:?} {e}"))),
+    }
 }

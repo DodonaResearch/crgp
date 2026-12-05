@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::sync::LazyLock;
 
 use jiff::civil::Date;
@@ -10,7 +10,10 @@ use serde_json::Value;
 use crate::config::{Context, Limits};
 use crate::error::Result;
 use crate::frontmatter;
-use crate::model::{Kind, read_lossy, walk_scope};
+use crate::fsx;
+use crate::model::Kind;
+use crate::routing::{self, Routing, lexical};
+use crate::snapshot::{Snapshot, open_root};
 use crate::text::{code_point, split_lines, thousands, tokens};
 
 const SLUG: &str = r"[a-z0-9]+(?:-[a-z0-9]+)*";
@@ -75,7 +78,26 @@ pub fn today() -> Date {
 }
 
 pub fn check(ctx: &Context, today: Date) -> Result<Report> {
-    check_with(ctx, today, None)
+    let root = open_root(ctx)?;
+    let snap = Snapshot::take_from(ctx, &root)?;
+    let exists = |rel: &str| fsx::kind_rel(&root, rel).is_some();
+    Ok(check_snapshot(ctx, &snap, today, &exists))
+}
+
+pub fn overlay_exists<'a>(
+    ctx: &'a Context,
+    snap: &'a Snapshot,
+    real: &'a dyn Fn(&str) -> bool,
+) -> impl Fn(&str) -> bool + 'a {
+    move |rel: &str| {
+        if snap.contains(rel) || snap.has_dir(rel) {
+            return true;
+        }
+        if ctx.in_scope(rel) || ctx.root_files().contains(&rel) {
+            return false;
+        }
+        real(rel)
+    }
 }
 
 struct Rules {
@@ -124,57 +146,67 @@ fn naming_kind(kind: Kind) -> &'static str {
     }
 }
 
-pub(crate) fn normalise(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
+fn link_target(rel: &str, target: &str) -> Option<String> {
+    let path = target.split('#').next().unwrap_or("");
+    let parent = match rel.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "",
+    };
+    if path.is_empty() {
+        return (!parent.is_empty()).then(|| parent.to_string());
     }
-    out
+    if parent.is_empty() {
+        lexical(path)
+    } else {
+        lexical(&format!("{parent}/{path}"))
+    }
 }
 
-fn resolve_like_python(path: &Path) -> PathBuf {
-    let lexical = normalise(path);
-    std::fs::canonicalize(&lexical).unwrap_or(lexical)
+pub fn routing_of(ctx: &Context, snap: &Snapshot) -> Routing {
+    let index = snap.text(ctx.index()).unwrap_or("");
+    let is_file = |rel: &str| snap.text(rel).is_some();
+    routing::parse(ctx, index, &is_file)
 }
 
-pub fn check_with(ctx: &Context, today: Date, fallback: Option<&Path>) -> Result<Report> {
+pub fn check_snapshot(
+    ctx: &Context,
+    snap: &Snapshot,
+    today: Date,
+    exists: &dyn Fn(&str) -> bool,
+) -> Report {
     let limits = ctx.config.limits.clone();
     let rules = Rules::new(ctx);
-    let root = ctx.root.as_path();
+    let roots = ctx.root_files();
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut files: Vec<(String, String)> = Vec::new();
 
-    for (rel, path) in walk_scope(ctx, root) {
-        if rel.contains(".conflict-") {
-            errors.push(format!("{rel}: unresolved distribution conflict copy"));
-            continue;
+    for entry in &snap.entries {
+        let rel = &entry.rel;
+        let is_root = roots.contains(&rel.as_str());
+        if !is_root {
+            if rel.contains(".conflict-") {
+                errors.push(format!("{rel}: unresolved distribution conflict copy"));
+                continue;
+            }
+            let kind = ctx.kind_of(rel).unwrap_or(Kind::Topic);
+            let rule = rules.for_kind(kind);
+            if entry.content.is_ok() && !rule.is_match(rel) {
+                errors.push(format!(
+                    "{rel}: name breaks the {} naming rule ({})",
+                    naming_kind(kind),
+                    rule.as_str()
+                ));
+                continue;
+            }
         }
-        let kind = ctx.kind_of(&rel).unwrap_or(Kind::Topic);
-        let rule = rules.for_kind(kind);
-        if !rule.is_match(&rel) {
-            errors.push(format!(
-                "{rel}: name breaks the {} naming rule ({})",
-                naming_kind(kind),
-                rule.as_str()
-            ));
-            continue;
+        match &entry.content {
+            Ok(text) => files.push((rel.clone(), text.clone())),
+            Err(problem) => errors.push(format!("{rel}: {problem}")),
         }
-        files.push((rel, read_lossy(&path)?));
     }
-    for rel in ctx.root_files() {
-        let path = root.join(rel);
-        if path.is_file() {
-            files.push((rel.to_string(), read_lossy(&path)?));
-        } else {
-            errors.push(format!("{rel}: missing"));
-        }
+    for rel in &snap.missing {
+        errors.push(format!("{rel}: missing"));
     }
 
     let banned = ctx.banned_chars();
@@ -201,9 +233,11 @@ pub fn check_with(ctx: &Context, today: Date, fallback: Option<&Path>) -> Result
             if path.starts_with('~') || path.starts_with('/') {
                 continue;
             }
-            let dest = root.join(rel).parent().unwrap_or(root).join(path);
-            if !dest.exists() && !fallback_exists(ctx, &dest, fallback) {
-                errors.push(format!("{rel}: broken link {target}"));
+            match link_target(rel, target) {
+                Some(dest) if !exists(&dest) => {
+                    errors.push(format!("{rel}: broken link {target}"));
+                }
+                _ => {}
             }
         }
         let kind = ctx.kind_of(rel).unwrap_or(Kind::Topic);
@@ -289,44 +323,37 @@ pub fn check_with(ctx: &Context, today: Date, fallback: Option<&Path>) -> Result
         .find(|(r, _)| r == index_rel)
         .map(|(_, t)| t.as_str())
         .unwrap_or("");
-    let table: String = index
-        .lines()
-        .filter(|l| l.starts_with('|'))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let canonical_root = resolve_like_python(root);
-    let mut linked: BTreeSet<String> = BTreeSet::new();
-    for (rel, text) in &files {
-        let base = canonical_root.join(rel);
-        let parent = base.parent().unwrap_or(&canonical_root).to_path_buf();
-        for target in links(text) {
-            let dest = resolve_like_python(&parent.join(target.split('#').next().unwrap_or("")));
-            if let Ok(r) = dest.strip_prefix(&canonical_root) {
-                linked.insert(crate::model::rel_string(r));
-            }
-        }
-    }
-
     let texts: BTreeMap<&str, &str> = files
         .iter()
         .map(|(r, t)| (r.as_str(), t.as_str()))
         .collect();
-    let mut routes: Vec<String> = Vec::new();
+    let is_file = |rel: &str| texts.contains_key(rel);
+    let routing = routing::parse(ctx, index, &is_file);
+    if !index.is_empty() && !routing.has_table() {
+        errors.push(format!(
+            "{index_rel}: no routing table (a Markdown table whose rows name context files)"
+        ));
+    }
+    let mut linked: BTreeSet<String> = BTreeSet::new();
+    for (rel, text) in &files {
+        for target in links(text) {
+            if let Some(dest) = link_target(rel, target) {
+                linked.insert(dest);
+            }
+        }
+    }
+
     for (rel, _) in &files {
         match ctx.kind_of(rel) {
-            Some(Kind::Topic) => {
-                if table.contains(&format!("]({})", ctx.rel_from_index(rel))) {
-                    routes.push(rel.clone());
-                } else {
-                    errors.push(format!("{rel}: no routing row in {index_rel}"));
-                }
+            Some(Kind::Topic) if !routing.routes(rel) => {
+                errors.push(format!("{rel}: no routing row in {index_rel}"));
             }
             Some(Kind::Project) => {
                 let stem = Path::new(rel)
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                if !index.contains(&format!("`{stem}`")) {
+                if !index.contains(&format!("`{stem}`")) && !routing.routes(rel) {
                     errors.push(format!(
                         "{rel}: not listed among the project files in {index_rel}"
                     ));
@@ -343,16 +370,30 @@ pub fn check_with(ctx: &Context, today: Date, fallback: Option<&Path>) -> Result
 
     let cpt = limits.chars_per_token;
     let index_tokens = tokens(index, cpt);
-    let loads: Vec<(String, usize)> = routes
+    let loads: Vec<(String, usize)> = routing
+        .rows
         .iter()
-        .map(|r| (r.clone(), index_tokens + tokens(texts[r.as_str()], cpt)))
-        .collect();
+        .map(|row| {
+            let total = index_tokens
+                + row
+                    .files
+                    .iter()
+                    .map(|f| tokens(texts[f.as_str()], cpt))
+                    .sum::<usize>();
+            (row.label(), total)
+        })
+        .fold(Vec::new(), |mut acc, (label, total)| {
+            if !acc.iter().any(|(l, _)| *l == label) {
+                acc.push((label, total));
+            }
+            acc
+        });
     let mut sorted = loads.clone();
     sorted.sort();
     for (r, t) in &sorted {
         if *t > limits.task_load_tokens {
             warnings.push(format!(
-                "{r}: task load {} tokens (index plus file) over the {} budget",
+                "{r}: task load {} tokens (index plus the row's files) over the {} budget",
                 thousands(*t),
                 thousands(limits.task_load_tokens)
             ));
@@ -394,31 +435,19 @@ pub fn check_with(ctx: &Context, today: Date, fallback: Option<&Path>) -> Result
             .filter(|a| **a > limits.freshness_days)
             .count(),
     };
-    Ok(Report {
+    Report {
         errors,
         warnings,
         measures,
         limits,
         loads,
         oldest_days: standing.iter().copied().max(),
-    })
+    }
 }
 
 fn links(text: &str) -> impl Iterator<Item = &str> {
     LINK.captures_iter(text)
         .filter_map(|c| c.get(1).map(|m| m.as_str()))
-}
-
-fn fallback_exists(ctx: &Context, dest: &Path, fallback: Option<&Path>) -> bool {
-    let Some(original) = fallback else {
-        return false;
-    };
-    let lexical = normalise(dest);
-    let Ok(rel) = lexical.strip_prefix(normalise(&ctx.root)) else {
-        return false;
-    };
-    let rel = crate::model::rel_string(rel);
-    !ctx.in_scope(&rel) && original.join(&rel).exists()
 }
 
 fn parse_date(value: &Value) -> Option<Date> {
@@ -741,8 +770,88 @@ mod tests {
         assert!(has(&report.warnings, "lines, limit 3"));
         assert!(has(&report.warnings, "ops/deploy.md: task load"));
         assert!(has(&report.warnings, "over the 10 budget"));
-        assert_eq!(report.measures.routes_over_budget, 1);
+        assert_eq!(report.measures.routes_over_budget, 2);
         assert!(report.errors.is_empty());
+    }
+
+    #[test]
+    fn an_index_without_a_routing_table_fails() {
+        let dir = fixture();
+        write(
+            dir.path(),
+            "OPERATIONS.md",
+            "# Index\n\nDeploying: [ops/deploy.md](ops/deploy.md).\n\nProject files: `billing`.\n\nArchive: [audit](ops/archive/2026-01-01-audit.md).\n",
+        );
+        let report = run(dir.path());
+        assert!(has(&report.errors, "OPERATIONS.md: no routing table"));
+        assert!(has(&report.errors, "ops/deploy.md: no routing row"));
+    }
+
+    #[test]
+    fn plain_paths_route_and_rows_sum_their_files() {
+        let dir = fixture();
+        write(dir.path(), "ops/dns.md", &topic("dns", "2026-12-01"));
+        write(
+            dir.path(),
+            "OPERATIONS.md",
+            "# Index\n\n| Task | Open |\n|---|---|\n| Deploying | ops/deploy.md, then ops/dns.md |\n| Projects | [ops/projects/README.md](ops/projects/README.md) |\n\nProject files: `billing`.\n\nArchive: [audit](ops/archive/2026-01-01-audit.md).\n",
+        );
+        let report = run(dir.path());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let m = &report.measures;
+        let t = |rel: &str| {
+            std::fs::read_to_string(dir.path().join(rel))
+                .unwrap()
+                .chars()
+                .count()
+                .div_ceil(4)
+        };
+        assert_eq!(
+            m.task_load_max_route.as_deref(),
+            Some("ops/deploy.md + ops/dns.md")
+        );
+        assert_eq!(
+            m.task_load_max_tokens,
+            m.index_tokens + t("ops/deploy.md") + t("ops/dns.md")
+        );
+    }
+
+    #[test]
+    fn symlinks_bad_encoding_and_oversized_files_are_errors() {
+        let dir = fixture();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("x.md"), topic("x", "2026-12-01")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("x.md"),
+            dir.path().join("ops/linked.md"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("ops/linked-dir")).unwrap();
+        std::fs::write(dir.path().join("ops/latin.md"), b"caf\xe9\n").unwrap();
+        std::fs::write(dir.path().join("ops/huge.md"), vec![b'a'; 2048]).unwrap();
+        let mut config = Config::default();
+        config.limits.max_file_bytes = 1024;
+        let report = run_with(dir.path(), config);
+        assert!(has(&report.errors, "ops/linked.md: is a symbolic link"));
+        assert!(has(&report.errors, "ops/linked-dir: is a symbolic link"));
+        assert!(has(&report.errors, "ops/latin.md: is not valid UTF-8"));
+        assert!(has(
+            &report.errors,
+            "ops/huge.md: is larger than the 1024 byte limit"
+        ));
+        assert_eq!(report.measures.files, 6);
+    }
+
+    #[test]
+    fn the_state_folder_is_never_read() {
+        let dir = fixture();
+        let config = Config {
+            state: "ops/.state".into(),
+            ..Config::default()
+        };
+        write(dir.path(), "ops/.state/proposals/x.md", "secret");
+        let report = run_with(dir.path(), config);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
     }
 
     #[test]
