@@ -70,6 +70,11 @@ pub fn make_patch(changes: &[FileChange]) -> Result<String> {
         } else {
             format!("b/{}", change.path)
         };
+        let work = (before.lines().count() as u64).saturating_mul(after.lines().count() as u64);
+        if work > DIFF_WORK_LIMIT {
+            out.push_str(&whole_file_patch(&original, &modified, before, after));
+            continue;
+        }
         let mut options = DiffOptions::new();
         options
             .set_original_filename(original)
@@ -78,6 +83,32 @@ pub fn make_patch(changes: &[FileChange]) -> Result<String> {
         out.push_str(&patch.to_string());
     }
     Ok(out)
+}
+
+pub const DIFF_WORK_LIMIT: u64 = 4_000_000;
+
+fn hunk_lines(out: &mut String, sign: char, text: &str) {
+    for line in text.split_inclusive('\n') {
+        out.push(sign);
+        out.push_str(line);
+        if !line.ends_with('\n') {
+            out.push_str("\n\\ No newline at end of file\n");
+        }
+    }
+}
+
+pub fn whole_file_patch(original: &str, modified: &str, before: &str, after: &str) -> String {
+    let old = before.split_inclusive('\n').count();
+    let new = after.split_inclusive('\n').count();
+    let start = |n: usize| if n == 0 { 0 } else { 1 };
+    let mut out = format!(
+        "--- {original}\n+++ {modified}\n@@ -{},{old} +{},{new} @@\n",
+        start(old),
+        start(new)
+    );
+    hunk_lines(&mut out, '-', before);
+    hunk_lines(&mut out, '+', after);
+    out
 }
 
 fn strip_side(path: &str) -> String {
@@ -287,6 +318,22 @@ mod tests {
         let moved = map(&[("a.md", "uno\ndos\ntres\n")]);
         assert!(apply_patch(&patch, |p| moved.get(p).cloned()).is_err());
         assert!(apply_patch(&patch, |_| None).is_err());
+    }
+
+    #[test]
+    fn pathological_diffs_fall_back_to_a_whole_file_hunk_that_applies() {
+        let before: String = (0..30_000).map(|n| format!("a{n}\n")).collect();
+        let after: String = (0..30_000).map(|n| format!("b{n}\n")).collect();
+        let current = map(&[("big.md", &before)]);
+        let desired = map(&[("big.md", &after)]);
+        let started = std::time::Instant::now();
+        round_trip(&current, &desired);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        let patch = make_patch(&changes_between(&current, &desired)).unwrap();
+        assert!(patch.contains("@@ -1,30000 +1,30000 @@"));
+        let no_newline = map(&[("x.md", &"x\n".repeat(3000))]);
+        let changed = map(&[("x.md", &format!("{}end", "y\n".repeat(3000)))]);
+        round_trip(&no_newline, &changed);
     }
 
     #[test]
