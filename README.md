@@ -159,8 +159,11 @@ written.
 On first use `crgp` writes the context's identity (a random id plus the root folder's
 device and inode numbers) into the state folder, and records it in every journal. Every
 decision, and recovery, is refused if the context opened does not match, so two contexts
-can never share one state folder. The state folder may not be, contain or overlap the
-context root, its root files or its scope folders.
+can never share one state folder. The identity file is staged, synced and published with
+a no-replace rename, and `crgp` never overwrites one it cannot read: it stops and says how
+to recover. The state folder may not be, contain or overlap the context root, its root
+files or its scope folders, compared both by resolved path and by the identity of every
+existing folder.
 
 Every state change records a `decided` timestamp.
 
@@ -206,7 +209,10 @@ banned_chars = []
 
 * Paths are relative to the context root. `state` may also be absolute or start with
   `~`; it holds proposals, backups, the apply journal and the archive of decided
-  proposals. No part of its path may be a symbolic link.
+  proposals. Symbolic links above the state folder, such as `/tmp` or `/var` on macOS,
+  are resolved once when the context is opened; the state folder itself and everything
+  below it are never reached through a symbolic link. The same resolution applies to the
+  context root.
 * `crgp` never follows a symbolic link inside the context, never reads or writes a file
   with more than one hard link, and never reads the state folder as part of the context,
   whatever name it is reached by.
