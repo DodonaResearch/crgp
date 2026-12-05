@@ -164,6 +164,18 @@ fn json_result<T: Serialize>(value: &T) -> Result<CallToolResult, ErrorData> {
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 
+async fn blocking<T, F>(work: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> crgp_core::Result<T> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(e) => Err(format!("the request failed: {e}")),
+    }
+}
+
 fn tool_error(message: impl Into<String>) -> Result<CallToolResult, ErrorData> {
     Ok(CallToolResult::error(vec![ContentBlock::text(
         message.into(),
@@ -229,9 +241,10 @@ impl CrgpServer {
             projects: args.projects,
             archive: args.archive,
         };
-        match search(&self.ctx, &args.text, scopes) {
+        let ctx = Arc::clone(&self.ctx);
+        match blocking(move || search(&ctx, &args.text, scopes)).await {
             Ok(hits) => json_result(&hits),
-            Err(e) => tool_error(e.to_string()),
+            Err(e) => tool_error(e),
         }
     }
 
@@ -243,9 +256,10 @@ impl CrgpServer {
         &self,
         Parameters(args): Parameters<RouteArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        match route(&self.ctx, &args.task, args.limit.unwrap_or(3)) {
+        let ctx = Arc::clone(&self.ctx);
+        match blocking(move || route(&ctx, &args.task, args.limit.unwrap_or(3))).await {
             Ok(plan) => json_result(&plan),
-            Err(e) => tool_error(e.to_string()),
+            Err(e) => tool_error(e),
         }
     }
 
@@ -271,12 +285,13 @@ impl CrgpServer {
         &self,
         Parameters(args): Parameters<CheckArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        match check(&self.ctx, crgp_core::check::today()) {
+        let ctx = Arc::clone(&self.ctx);
+        match blocking(move || check(&ctx, crgp_core::check::today())).await {
             Ok(report) => {
                 let report = if args.strict { report.strict() } else { report };
                 json_result(&report)
             }
-            Err(e) => tool_error(e.to_string()),
+            Err(e) => tool_error(e),
         }
     }
 
@@ -285,9 +300,10 @@ impl CrgpServer {
         description = "Report the context's measures (index size, task load, freshness, amendment flow) against its limits, with a status for each."
     )]
     async fn audit(&self) -> Result<CallToolResult, ErrorData> {
-        match audit::audit(&self.ctx, &jiff::ZonedDateTime::now()) {
+        let ctx = Arc::clone(&self.ctx);
+        match blocking(move || audit::audit(&ctx, &jiff::ZonedDateTime::now())).await {
             Ok(report) => json_result(&report),
-            Err(e) => tool_error(e.to_string()),
+            Err(e) => tool_error(e),
         }
     }
 
@@ -307,18 +323,24 @@ impl CrgpServer {
             .into_iter()
             .map(|f| (f.path, f.content))
             .collect();
-        match amend::propose_replacements(
-            &self.ctx,
-            &replacements,
-            Some(&args.summary),
-            &jiff::ZonedDateTime::now(),
-        ) {
+        let ctx = Arc::clone(&self.ctx);
+        let summary = args.summary;
+        let proposed = blocking(move || {
+            amend::propose_replacements(
+                &ctx,
+                &replacements,
+                Some(&summary),
+                &jiff::ZonedDateTime::now(),
+            )
+        })
+        .await;
+        match proposed {
             Ok(made) => json_result(&serde_json::json!({
                 "proposal": made.proposal,
                 "check_errors": made.check.errors,
                 "next_step": format!("A steward reviews it with: crgp review show {}", made.proposal.id),
             })),
-            Err(e) => tool_error(e.to_string()),
+            Err(e) => tool_error(e),
         }
     }
 
@@ -521,16 +543,24 @@ impl Tracker {
         f(&mut self.slots.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    fn admit(&self, id: RequestId, permit: OwnedSemaphorePermit) {
+    fn try_admit(
+        &self,
+        id: RequestId,
+        permit: OwnedSemaphorePermit,
+    ) -> std::result::Result<(), OwnedSemaphorePermit> {
         self.with(|m| {
+            if m.contains_key(&id) {
+                return Err(permit);
+            }
             m.insert(
                 id,
                 Slot {
                     permit: Some(permit),
                     ..Slot::default()
                 },
-            )
-        });
+            );
+            Ok(())
+        })
     }
 
     fn take(&self, id: &RequestId) -> Option<OwnedSemaphorePermit> {
@@ -689,14 +719,28 @@ where
     }
 
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
-        let permit = Arc::clone(&self.slots).acquire_owned().await.ok()?;
-        let message = self.inner.receive().await?;
-        if let JsonRpcMessage::Request(request) = &message {
-            self.tracker.admit(request.id.clone(), permit);
-        } else if let Some(id) = cancelled_id(&message) {
-            self.tracker.cancelled(&id);
+        loop {
+            let permit = Arc::clone(&self.slots).acquire_owned().await.ok()?;
+            let message = self.inner.receive().await?;
+            if let JsonRpcMessage::Request(request) = &message {
+                let id = request.id.clone();
+                if let Err(permit) = self.tracker.try_admit(id.clone(), permit) {
+                    drop(permit);
+                    let reply = JsonRpcMessage::error(
+                        ErrorData::invalid_request(
+                            format!("request id {id} is already in use by an outstanding request"),
+                            None,
+                        ),
+                        Some(id),
+                    );
+                    let _ = self.inner.send(reply).await;
+                    continue;
+                }
+            } else if let Some(id) = cancelled_id(&message) {
+                self.tracker.cancelled(&id);
+            }
+            return Some(message);
         }
-        Some(message)
     }
 
     fn close(
@@ -768,21 +812,50 @@ mod tests {
         let gate = Arc::new(Semaphore::new(1));
         let tracker = Tracker::default();
         let id = RequestId::Number(7);
-        tracker.admit(id.clone(), Arc::clone(&gate).acquire_owned().await.unwrap());
+        assert!(
+            tracker
+                .try_admit(id.clone(), Arc::clone(&gate).acquire_owned().await.unwrap())
+                .is_ok()
+        );
         tracker.cancelled(&id);
         assert_eq!(gate.available_permits(), 0);
         tracker.handler_done(&id);
         assert_eq!(gate.available_permits(), 1);
 
         let other = RequestId::Number(8);
-        tracker.admit(
-            other.clone(),
-            Arc::clone(&gate).acquire_owned().await.unwrap(),
+        assert!(
+            tracker
+                .try_admit(
+                    other.clone(),
+                    Arc::clone(&gate).acquire_owned().await.unwrap()
+                )
+                .is_ok()
         );
         tracker.handler_done(&other);
         assert_eq!(gate.available_permits(), 0);
         drop(tracker.take(&other));
         assert_eq!(gate.available_permits(), 1);
+
+        let roomy = Arc::new(Semaphore::new(2));
+        let same = RequestId::Number(9);
+        assert!(
+            tracker
+                .try_admit(
+                    same.clone(),
+                    Arc::clone(&roomy).acquire_owned().await.unwrap()
+                )
+                .is_ok()
+        );
+        let refused = tracker.try_admit(
+            same.clone(),
+            Arc::clone(&roomy).acquire_owned().await.unwrap(),
+        );
+        assert!(refused.is_err());
+        drop(refused);
+        assert_eq!(roomy.available_permits(), 1);
+        tracker.handler_done(&same);
+        drop(tracker.take(&same));
+        assert_eq!(roomy.available_permits(), 2);
     }
 
     #[tokio::test]
