@@ -199,6 +199,15 @@ impl Dir {
         }
     }
 
+    pub fn has_extra_links(&self, name: &str) -> io::Result<Option<bool>> {
+        check_name(name)?;
+        match statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => Ok(Some(st.st_nlink > 1)),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     pub fn sub(&self, name: &str) -> io::Result<Dir> {
         check_name(name)?;
         match self.kind(name)? {
