@@ -29,6 +29,10 @@ pub struct Limits {
     pub freshness_days: i64,
     pub chars_per_token: usize,
     pub stall_days: i64,
+    pub max_file_bytes: u64,
+    pub max_amendment_bytes: u64,
+    pub max_files: usize,
+    pub max_waiting_proposals: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -60,6 +64,10 @@ impl Default for Limits {
             freshness_days: 90,
             chars_per_token: 4,
             stall_days: 3,
+            max_file_bytes: 1_048_576,
+            max_amendment_bytes: 4_194_304,
+            max_files: 10_000,
+            max_waiting_proposals: 20,
         }
     }
 }
@@ -110,11 +118,7 @@ impl Context {
         let topics = clean_dir(&config.topics, "topics")?;
         let projects = clean_dir(&config.projects, "projects")?;
         let archive = clean_dir(&config.archive, "archive")?;
-        if config.limits.chars_per_token == 0 {
-            return Err(Error::Config(
-                "limits.chars_per_token must be at least 1".into(),
-            ));
-        }
+        validate_limits(&config.limits)?;
         let banned = config
             .text
             .banned_chars
@@ -251,6 +255,36 @@ impl Context {
     }
 }
 
+pub const MAX_DAYS: i64 = 36_500;
+
+fn validate_limits(limits: &Limits) -> Result<()> {
+    let positive = [
+        ("chars_per_token", limits.chars_per_token as u64),
+        ("index_lines", limits.index_lines as u64),
+        ("task_load_tokens", limits.task_load_tokens as u64),
+        ("max_file_bytes", limits.max_file_bytes),
+        ("max_amendment_bytes", limits.max_amendment_bytes),
+        ("max_files", limits.max_files as u64),
+        ("max_waiting_proposals", limits.max_waiting_proposals as u64),
+    ];
+    for (name, value) in positive {
+        if value == 0 {
+            return Err(Error::Config(format!("limits.{name} must be at least 1")));
+        }
+    }
+    for (name, value) in [
+        ("freshness_days", limits.freshness_days),
+        ("stall_days", limits.stall_days),
+    ] {
+        if !(0..=MAX_DAYS).contains(&value) {
+            return Err(Error::Config(format!(
+                "limits.{name} must be between 0 and {MAX_DAYS}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn parent_parts(rel: &str) -> Vec<&str> {
     let mut parts: Vec<&str> = rel.split('/').collect();
     parts.pop();
@@ -363,6 +397,20 @@ mod tests {
         assert_eq!(config.limits.task_load_tokens, 10000);
         assert_eq!(config.limits.stall_days, 3);
         assert!(config.text.banned_chars.is_empty());
+    }
+
+    #[test]
+    fn rejects_out_of_range_limits() {
+        for text in [
+            "[limits]\nstall_days = -1\n",
+            "[limits]\nstall_days = 9223372036854775807\n",
+            "[limits]\nfreshness_days = 100000\n",
+            "[limits]\nmax_file_bytes = 0\n",
+            "[limits]\nchars_per_token = 0\n",
+        ] {
+            let config = Config::parse(text).unwrap();
+            assert!(Context::with_config("/tmp/x", config).is_err(), "{text}");
+        }
     }
 
     #[test]
