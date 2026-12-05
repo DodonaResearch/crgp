@@ -36,7 +36,7 @@ A context is ordinary Markdown in a folder:
 
 Agents read the index, then open only the files their task needs. Changes go through
 amendments: an agent proposes a patch, and a human steward applies or rejects it. An
-amendment is applied only if the result passes `crgp check`.
+amendment is applied only if the result has no `crgp check` errors.
 
 ## Install
 
@@ -80,16 +80,16 @@ folder upwards that holds `crgp.toml`, then the current folder.
 |---|---|
 | `crgp init [DIR] [--force]` | Scaffold a minimal conforming context |
 | `crgp check [--json] [--strict]` | Validate the context; exits 1 on any error, and `--strict` treats warnings as errors |
-| `crgp search TEXT [--topics] [--projects] [--archive] [--json]` | Match text against titles, purposes, routes, repos and headings without loading the files; searches topics and projects by default |
+| `crgp search TEXT [--topics] [--projects] [--archive] [--json]` | Match text against titles, purposes, routes, repos and headings, printing paths rather than file contents; searches topics and projects by default |
 | `crgp audit [--json]` | Print the measures with their limits and a status for each |
 | `crgp route TASK [--limit N] [--json]` | Rank the topic files for a task, with their load in tokens, and warn when the index plus those files exceeds the budget |
 | `crgp propose --from DIR [--summary TEXT] [--json]` | Diff a working copy against the context and write a proposal |
 | `crgp review [list]` | List proposals and their states |
 | `crgp review show ID` | Print a proposal's summary, flags and patch |
-| `crgp review apply ID` | Apply a proposal (steward only) |
-| `crgp review reject ID` | Reject a proposal (steward only) |
-| `crgp review sweep` | Supersede stalled proposals whose patch no longer applies (steward only) |
-| `crgp review recover` | Recover from an interrupted apply recorded in the journal (steward only) |
+| `crgp review apply ID` | Apply a proposal (command line only, for the steward) |
+| `crgp review reject ID` | Reject a proposal (command line only, for the steward) |
+| `crgp review sweep` | Supersede stalled proposals whose patch no longer applies (command line only, for the steward) |
+| `crgp review recover` | Recover from an interrupted apply recorded in the journal (command line only, for the steward) |
 | `crgp serve` | Run the MCP server over stdio |
 
 ### What `check` validates
@@ -101,11 +101,13 @@ Errors (exit 1):
 * an index with no routing table;
 * a symbolic link, a file with more than one hard link, a file that is not valid UTF-8,
   or a file over `max_file_bytes` anywhere in the context;
+* more files in the topics, projects and archive folders than `max_files` (a context over
+  `max_context_bytes` is refused outright rather than checked);
 * missing or malformed frontmatter, a missing or unknown key, or a `kind` that does not
   match the file's folder;
 * a `last_verified` that is not `YYYY-MM-DD` or lies in the future;
 * a topic file with no row in the index's routing table;
-* a project file not listed in the index by name in backticks;
+* a project file not listed in the index by name in backticks or in a routing row;
 * an archive record that no context file links to;
 * a broken relative link;
 * a banned character (see `banned_chars` below);
@@ -149,40 +151,70 @@ is the index plus every file it names.
    further decision is taken until it is cleared. `crgp review reject ID` marks a
    proposal `rejected` under the same lock.
 4. A proposal still waiting after the stall period whose patch no longer applies is
-   marked `superseded` by `crgp review sweep`, which also runs whenever `review` or
-   `propose` runs. A proposal that cannot be read is reported and left as it is.
+   marked `superseded` by `crgp review sweep`, which also runs whenever `crgp review` or
+   `crgp propose` runs (the MCP server never does). A proposal that cannot be read is reported and left as it is.
+
+#### File metadata
 
 A CRGP context is plain Markdown, so `crgp` refuses to replace or restore a file that
-carries security metadata it cannot reproduce exactly: an access control list, any
-extended attribute (apart from `security.selinux` labels and the macOS
-`com.apple.provenance` marker, which the system sets itself), or a setuid, setgid or
-sticky bit. On macOS an extended access control list is detected with `acl_get_fd_np`;
-any failure to inspect it, other than the documented "no ACL" and end-of-list results,
-also refuses.
-It also refuses to create or replace a file in a folder with a default access control
-list, which a new file would inherit (on macOS, any extended ACL on the folder). The same
-checks run again, together with the file's identity, mode, owner and group, immediately
-before each staged file is renamed into place, so a change made during the apply is
-detected rather than overwritten. A replaced or restored file keeps its
-original mode, owner and group: the staging file stays private to `crgp` while it is
-written, then takes the original owner and group (the apply is refused if that is not
-permitted) and mode, and is checked before it is renamed into place. The journal records
-them, and the names of rollback and recovery staging files, so an interruption at any
-point can be recovered. A file that an apply creates takes the parent folder's default, subject to the
-umask. Backups are written readable by their owner only. The names of staging files are
-recorded in the journal before any of them is created, so an interruption while staging
-is cleaned up by the next review command. `max_files` applies to the result of an apply
-as well as to the live context.
+carries metadata it does not reproduce: an access control list, any extended attribute
+other than the file's SELinux label (`security.selinux`) and the macOS
+`com.apple.provenance` marker, or a setuid, setgid or sticky bit. On macOS an extended
+access control list is detected with `acl_get_fd_np`; any failure to inspect it, other
+than the documented "no ACL" and end-of-list results, also refuses. It also refuses to
+create or replace a file in a folder with a default access control list, which a new file
+would inherit (on macOS, any extended ACL on the folder). These checks run in a preflight
+before any backup, staging file or journal is written.
 
-`crgp review recover` restores the files an interrupted apply touched from its backups,
-or finishes recording an apply that had committed but not yet been archived. The journal
-records each file's hash before and after the apply, so recovery leaves untouched files
-alone, and reports any file whose content is neither, without overwriting it. Each backup
-is checked against the recorded hash before it is restored; a damaged backup is reported
-and the live file is left as it is. A rejection is journalled too, so an archive step
-that fails is finished by the next review command. A proposal
-whose journal would be too large for recovery to read is refused before anything is
-written.
+A replaced or restored file keeps its original mode, owner, group and SELinux label. An
+administrator-assigned label is part of the file's access policy, so it is never left to
+the default: the staging file stays private to `crgp` while it is written, then takes
+the original owner and group (the apply is refused if that is not permitted), mode and
+label, each verified by reading it back, before it is renamed into place. If the label
+cannot be set or verified, the apply is refused and its staging files are removed. On
+systems without SELinux the label is absent and nothing extra happens. A file that an
+apply creates keeps the defaults of its folder: the umask for its mode, and the policy's
+default label. Backups are written readable by their owner only.
+
+Immediately before each staged file is renamed into place, apply checks again that the
+target's folder, identity, content, mode, owner, group, label and metadata are what the
+preflight saw, and that the staged copy still has the identity, permissions, label and
+content it was written with. A mismatch stops the apply, which rolls back what it had
+already committed.
+
+#### Journal and recovery
+
+Before an apply changes anything it writes a journal to the state folder. The journal
+records, for each file, its hash before and after the apply, its mode, owner, group and
+label, and the names of the staging files, each recorded before the file is created.
+Rollback and recovery record the names of their own staging files the same way.
+
+`crgp review recover` acts on that journal. Other review commands finish a committed
+apply or rejection and clean up a prepared one by themselves, and otherwise refuse to take
+a decision until recovery has run. Recovery restores each file the apply had replaced or deleted from its backup (after checking the
+backup against the recorded hash), removes each file the apply had created, leaves alone
+any file still at its original content, removes recorded staging files, and finishes the
+record and archive of an apply or rejection that had already committed. Immediately
+before each restore or removal it checks the folder's identity and the target's identity,
+content, mode, owner, group, label and metadata against what it saw when it planned; for
+a restore it also checks the parent folder's inherited ACL and the copy it staged.
+Inline rollback during an apply makes the same checks, again after writing each restore
+copy. Anything unexpected is reported to the steward, the file is left as it is and the
+journal is kept.
+
+Recovery reverses only the journalled changes. Some artefacts can remain after an
+interruption and are safe to remove by hand once you are satisfied: folders created for
+new files, which `check` ignores while they are empty, and backups under the state
+folder's `backups` folder, including backups written just before an interrupted apply
+recorded its journal. `crgp` keeps backups deliberately and never deletes them. These
+guarantees assume a local filesystem with POSIX semantics, where a rename within a folder
+is atomic and `fsync` on files and folders makes them durable; on storage that does not
+honour `fsync`, a power loss can lose recent changes.
+
+A rejection is journalled too, so an archive step that fails is finished by the next
+review command. A proposal whose journal would be too large for recovery to read is
+refused before anything is written. `max_files` and `max_context_bytes` apply to the
+result of an apply as well as to the live context.
 
 On first use `crgp` writes the context's identity (a random id plus the root folder's
 device and inode numbers) into the state folder, and records it in every journal. Every
@@ -200,17 +232,18 @@ Every state change records a `decided` timestamp.
 
 `crgp` serialises its own decisions with a lock in the state folder, and it detects
 edits by other writers. Immediately before every change it makes, whether applying,
-rolling back or recovering, it checks that the folder, the file's identity, its content,
-its mode, owner and group and its security metadata are still what it expects, and that
-the staged copy it is about to publish is the one it wrote. It never replaces a file that
-another writer has created. On any mismatch it leaves the file alone, keeps the journal
-and reports a conflict for the steward.
+rolling back or recovering, it checks the folder, the file's identity, content, mode,
+owner, group, label and security metadata, and the staged copy it is about to publish, as
+described above. It never replaces a file that another writer has created. On any
+mismatch it leaves the file alone, keeps the journal and reports a conflict for the
+steward. A change made by another writer in the short interval between that final check
+and the rename or removal cannot be detected.
 
 ### Security notes
 
 * Concurrent edits by other writers during an apply or a recovery are out of scope:
-  `crgp` detects them and stops, but it does not guarantee atomicity with other writers.
-  Do not edit the context while an apply or a recovery runs.
+  `crgp` detects them at each check and stops, but it does not guarantee atomicity with
+  other writers. Do not edit the context while an apply or a recovery runs.
 * A refusal for unsupported metadata, an access control list or a size limit happens
   before any backup, staging file or journal is written.
 * The index and the orchestration file must be different files; a configuration that
@@ -259,31 +292,35 @@ banned_chars = []
   proposals. An absolute `state` must lie genuinely outside the context. `crgp` resolves
   it one component at a time from `/`, expanding at most 40 symbolic links, and refuses it
   the moment the walk visits the root or any folder inside it, even if a later link leads
-  back out; it then asks for a path relative to the root instead. An external state folder is opened once with the context and used
-  through that handle.
+  back out; it then asks for a path relative to the root instead. An external state
+  folder that exists when the context is opened is opened once and used through that
+  handle; one created later is opened on first use and kept.
 * **Trust boundary.** You must trust the folders above the configured context root, and
   above an external absolute state folder: `crgp` resolves links there once, with normal
   filesystem semantics, so system links such as `/tmp` and `/var` on macOS work. From the
   context root downwards every component is opened without following links: the root
   itself (a root that is a symbolic link is refused), every context file, and a state
-  folder configured inside the context, whether written as a relative path or as an
-  absolute path that lands inside the root. `crgp.toml` is read through the same pinned
-  root handle that every operation then uses.
+  folder configured inside the context, which must be written as a relative path: an
+  absolute state path that reaches into the context is refused. `crgp.toml` is read
+  through the same pinned root handle that every operation then uses.
 * `crgp` never follows a symbolic link inside the context, never reads or writes a file
   with more than one hard link, and never reads the state folder as part of the context,
   whatever name it is reached by.
-* `max_file_bytes` caps every file `crgp` reads or proposes; `max_amendment_bytes` caps
+* `max_file_bytes` caps every context file `crgp` reads or proposes; `max_amendment_bytes` caps
   the total size of one proposal; `max_files` caps how many files a context may hold;
   `max_waiting_proposals` caps how many proposals may wait at once. A proposal's
   summary may be at most 512 KiB, and `crgp` refuses a proposal before publishing it if
   any of its files would exceed what a reviewer's command can read.
-* `max_context_bytes` caps the total size of the context read for one operation;
+* `max_context_bytes` caps the total bytes read into one snapshot of the context, which
+  `check`, `audit`, `search`, `route`, resource listing, `propose` and `apply` take;
+  `read_file` and reading a single resource open just that file, bounded by
+  `max_file_bytes`.
   `max_search_results` and `max_route_results` cap the matches returned, and the output
   says when results were cut short. Search and route queries may be at most 1 KiB.
-  `mcp_concurrency` is how many MCP requests are worked on at once, from 1 to 64. Both
-  `max_files` and `max_context_bytes` apply to the result of an apply as well as to the
-  live context, so an amendment that would cross either limit is refused before anything
-  is written.
+  `mcp_concurrency` is how many MCP requests are worked on at once, from 1 to 64.
+  `max_response_bytes` caps the size of one MCP response. Both `max_files` and
+  `max_context_bytes` apply to the result of an apply as well as to the live context, so
+  an amendment that would cross either limit is refused before anything is written.
 * `stall_days` and `freshness_days` must lie between 0 and 36,500.
 * `banned_chars` is a per-context house rule, written as code points. For example,
   `banned_chars = ["U+2013", "U+2014"]` bans en and em dashes.
@@ -297,8 +334,10 @@ banned_chars = []
   purpose and kind in each resource's metadata.
 * **Tools:** `search`, `route`, `read_file`, `check`, `audit`, `propose_amendment` and
   `list_proposals`. `read_file` takes a context-relative path and refuses absolute
-  paths, `..` and symbolic links. Every tool reads the context through the same scoped
-  snapshot, so none of them follows a symbolic link or reads the state folder.
+  paths, `..` and symbolic links. `search`, `route`, `check`, `audit`, resource listing
+  and `propose_amendment` read the context through one scoped snapshot; `read_file` and
+  resource reads open a single file through the same guarded opener. None of them follows
+  a symbolic link or reads the state folder.
 * **Prompts:** `amend` (how to record a new fact as an amendment) and `prune` (find stale
   or duplicated text in the files you opened).
 
@@ -310,8 +349,13 @@ stdout, so a client that reads slowly holds back its own requests and neither re
 nor responses queue up without limit. A request keeps its place until its handler has
 finished and its response has been written or, if the client cancelled it, discarded; a
 request cancelled while waiting for a work permit stops waiting at once. A response
-larger than `max_response_bytes` (8 MiB by default) is replaced by an error. The residual
-is small and fixed: rmcp still creates one task per admitted request.
+larger than `max_response_bytes` (8 MiB by default) is replaced by an error. A request
+whose id matches one that is still outstanding is refused with a JSON-RPC error, and the
+first request keeps its place. Heavy tool work, including diff generation, runs off the
+async executor while holding its permit, and a diff whose line counts multiply to more
+than 4,000,000 is written as a single hunk that replaces the whole file, so no proposal
+can keep the diff running for long. The residual is small and fixed: rmcp still creates
+one task per admitted request.
 
 There is no tool to apply or reject a proposal. `propose_amendment` writes a proposal and
 never applies it; a steward decides from the command line. That separation is the
