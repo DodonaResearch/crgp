@@ -8,7 +8,7 @@ use crgp_core::check::{Report, check};
 use crgp_core::config::{Context, discover_root, expand_tilde};
 use crgp_core::route::route;
 use crgp_core::search::{Scopes, search};
-use crgp_core::text::thousands;
+use crgp_core::text::{escape_line, escape_terminal, thousands};
 use crgp_core::{audit, scaffold};
 use jiff::ZonedDateTime;
 
@@ -117,6 +117,8 @@ enum Review {
     Apply { id: String },
     #[command(about = "Reject a proposal")]
     Reject { id: String },
+    #[command(about = "Supersede stalled proposals whose patch no longer applies")]
+    Sweep,
 }
 
 pub fn run() -> Result<ExitCode> {
@@ -367,11 +369,8 @@ fn run_propose(ctx: &Context, from: &Path, summary: Option<&str>, json: bool) ->
         anyhow::bail!("working copy {} is not a folder", from.display());
     }
     let now = now();
-    for id in amend::supersede_stalled(ctx, &now)? {
-        eprintln!("crgp: proposal {id} stalled and no longer applies; marked superseded");
-    }
-    let desired = amend::scope_files(ctx, &from)?;
-    let made = amend::propose(ctx, &desired, summary, &now)?;
+    report_sweep(&amend::sweep(ctx, &now)?, true);
+    let made = amend::propose_from_dir(ctx, &from, summary, &now)?;
     let p = &made.proposal;
     if json {
         println!("{}", serde_json::to_string_pretty(p)?);
@@ -385,23 +384,41 @@ fn run_propose(ctx: &Context, from: &Path, summary: Option<&str>, json: bool) ->
             p.files.join(", ")
         );
         for f in p.flags() {
-            println!("flag     {f}");
+            println!("flag     {}", escape_line(f));
         }
         for e in &made.check.errors {
-            println!("error    {e}");
+            println!("error    {}", escape_line(e));
         }
         println!("A steward reviews it with: crgp review show {}", p.id);
     }
     Ok(ExitCode::SUCCESS)
 }
 
+fn report_sweep(swept: &amend::Sweep, to_stderr: bool) {
+    let mut lines: Vec<String> = swept
+        .superseded
+        .iter()
+        .map(|id| format!("Proposal {id} stalled and no longer applies; marked superseded. Its notes stay open."))
+        .collect();
+    lines.extend(swept.skipped.iter().map(|(id, why)| {
+        format!(
+            "Proposal {id} stalled but could not be evaluated ({}); left as proposed.",
+            escape_line(why)
+        )
+    }));
+    for line in lines {
+        if to_stderr {
+            eprintln!("crgp: {line}");
+        } else {
+            println!("{line}");
+        }
+    }
+}
+
 fn run_review(ctx: &Context, action: Review) -> Result<ExitCode> {
     let now = now();
-    for id in amend::supersede_stalled(ctx, &now)? {
-        println!(
-            "Proposal {id} stalled and no longer applies; marked superseded. Its notes stay open."
-        );
-    }
+    let swept = amend::sweep(ctx, &now)?;
+    report_sweep(&swept, false);
     let store = Store::new(ctx);
     match action {
         Review::List => {
@@ -416,34 +433,40 @@ fn run_review(ctx: &Context, action: Review) -> Result<ExitCode> {
                     p.status.as_str(),
                     p.added_lines,
                     p.removed_lines,
-                    p.headline()
+                    escape_line(p.headline())
                 );
+            }
+        }
+        Review::Sweep => {
+            if swept.superseded.is_empty() && swept.skipped.is_empty() {
+                println!("No stalled proposals to supersede.");
             }
         }
         Review::Show { id } => {
             let p = store.load(&id)?;
             println!(
-                "Proposal {} ({}, {}, +{} -{} lines, {})",
+                "Proposal {} ({}, {}, from {}, +{} -{} lines, {})",
                 p.id,
                 p.status.as_str(),
-                p.date,
+                escape_line(&p.date),
+                escape_line(&p.host),
                 p.added_lines,
                 p.removed_lines,
-                p.files.join(", ")
+                escape_line(&p.files.join(", "))
             );
             if let Some(d) = &p.decided {
-                println!("Decided: {d}");
+                println!("Decided: {}", escape_line(d));
             }
             for f in p.flags() {
-                println!("WARNING: {f}");
+                println!("WARNING: {}", escape_line(f));
             }
             println!();
             match store.summary_text(&p) {
-                Some(s) => println!("{}", s.trim_end()),
-                None => println!("{}", p.summary),
+                Some(s) => println!("{}", escape_terminal(s.trim_end())),
+                None => println!("{}", escape_terminal(&p.summary)),
             }
             println!();
-            print!("{}", store.patch_text(&p)?);
+            print!("{}", escape_terminal(&store.patch_text(&p)?));
         }
         Review::Apply { id } => match amend::apply(ctx, &id, &now) {
             Ok(done) => {
@@ -457,7 +480,7 @@ fn run_review(ctx: &Context, action: Review) -> Result<ExitCode> {
                 );
             }
             Err(crgp_core::Error::Refused(msg)) => {
-                println!("crgp review: {msg}");
+                println!("crgp review: {}", escape_terminal(&msg));
                 return Ok(ExitCode::from(1));
             }
             Err(e) => return Err(e.into()),
@@ -465,7 +488,7 @@ fn run_review(ctx: &Context, action: Review) -> Result<ExitCode> {
         Review::Reject { id } => match amend::reject(ctx, &id, &now) {
             Ok(p) => println!("Rejected {}.", p.id),
             Err(crgp_core::Error::Refused(msg)) => {
-                println!("crgp review: {msg}");
+                println!("crgp review: {}", escape_terminal(&msg));
                 return Ok(ExitCode::from(1));
             }
             Err(e) => return Err(e.into()),

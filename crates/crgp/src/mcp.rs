@@ -5,7 +5,6 @@ use crgp_core::amend::{self, Store};
 use crgp_core::check::check;
 use crgp_core::config::Context;
 use crgp_core::model::context_files;
-use crgp_core::paths::resolve_existing;
 use crgp_core::route::route;
 use crgp_core::search::{Scopes, search};
 use crgp_core::{audit, model};
@@ -194,11 +193,7 @@ impl CrgpServer {
         &self,
         Parameters(args): Parameters<ReadFileArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let path = match resolve_existing(&self.ctx, &args.path) {
-            Ok(p) => p,
-            Err(e) => return tool_error(e.to_string()),
-        };
-        match model::read_lossy(&path) {
+        match model::read_context_file(&self.ctx, &args.path) {
             Ok(text) => Ok(CallToolResult::success(vec![ContentBlock::text(text)])),
             Err(e) => tool_error(e.to_string()),
         }
@@ -248,13 +243,9 @@ impl CrgpServer {
             .into_iter()
             .map(|f| (f.path, f.content))
             .collect();
-        let desired = match amend::with_replacements(&self.ctx, &replacements) {
-            Ok(d) => d,
-            Err(e) => return tool_error(e.to_string()),
-        };
-        match amend::propose(
+        match amend::propose_replacements(
             &self.ctx,
-            &desired,
+            &replacements,
             Some(&args.summary),
             &jiff::ZonedDateTime::now(),
         ) {
@@ -436,10 +427,8 @@ impl ServerHandler for CrgpServer {
             .uri
             .strip_prefix(RESOURCE_PREFIX)
             .ok_or_else(|| ErrorData::resource_not_found("not a crgp context resource", None))?;
-        let path = resolve_existing(&self.ctx, rel)
+        let text = model::read_context_file(&self.ctx, rel)
             .map_err(|e| ErrorData::resource_not_found(e.to_string(), None))?;
-        let text =
-            model::read_lossy(&path).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         Ok(ReadResourceResult::new(vec![
             ResourceContents::text(text, request.uri.clone()).with_mime_type("text/markdown"),
         ])
