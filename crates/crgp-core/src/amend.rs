@@ -950,6 +950,7 @@ pub enum Point<'a> {
     AfterStage { index: usize },
     BeforeOwnership { index: usize },
     RestoreStaged { path: &'a str },
+    BeforeLabel { index: usize },
     BeforeRecordSync { id: &'a str },
     BeforeIdentityPublish,
 }
@@ -989,6 +990,8 @@ pub struct JournalChange {
     pub base_perms: Option<JournalPerms>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_staged: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1017,6 +1020,7 @@ fn journal_change(
     c: &FileChange,
     staged: Option<String>,
     perms: Option<fsx::Perms>,
+    label: Option<&[u8]>,
 ) -> JournalChange {
     JournalChange {
         path: c.path.clone(),
@@ -1027,6 +1031,7 @@ fn journal_change(
         staged,
         base_perms: perms.map(JournalPerms::from_perms),
         restore_staged: None,
+        base_label: label.map(hex_encode),
     }
 }
 
@@ -1041,8 +1046,12 @@ fn check_journal_size(changes: &[FileChange]) -> Result<()> {
         changes: changes
             .iter()
             .map(|c| {
-                let mut jc =
-                    journal_change(c, Some(format!(".crgp-stage-{}", "0".repeat(24))), None);
+                let mut jc = journal_change(
+                    c,
+                    Some(format!(".crgp-stage-{}", "0".repeat(24))),
+                    None,
+                    Some(&[0u8; 255]),
+                );
                 jc.restore_staged = Some(format!(".crgp-stage-{}", "0".repeat(24)));
                 jc.base_perms = Some(JournalPerms {
                     mode: "7777".into(),
@@ -1208,6 +1217,28 @@ struct Staged {
     staged: Option<String>,
     perms: Option<fsx::Perms>,
     target_id: Option<fsx::DirId>,
+    label_attr: String,
+    label: Option<Vec<u8>>,
+}
+
+impl Staged {
+    fn carried(&self) -> Option<(&str, &[u8])> {
+        self.label.as_deref().map(|v| (self.label_attr.as_str(), v))
+    }
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+        .collect()
 }
 
 fn verify_live(
@@ -1245,13 +1276,16 @@ fn verify_live(
                     change.path
                 )));
             }
-            if s.dir.entry_id(&s.name)? != s.target_id || s.dir.perms(&s.name)? != s.perms {
+            if s.dir.entry_id(&s.name)? != s.target_id
+                || s.dir.perms(&s.name)? != s.perms
+                || s.dir.label(&s.name, &s.label_attr)? != s.label
+            {
                 return Err(io::Error::other(format!(
                     "the identity, mode, owner or group of {} changed during the apply",
                     change.path
                 )));
             }
-            if let Some(problem) = s.dir.metadata_problem(&s.name)? {
+            if let Some(problem) = s.dir.metadata_problem_with(&s.name, &s.label_attr)? {
                 return Err(io::Error::other(format!(
                     "{} {problem}; crgp only replaces plain files",
                     change.path
@@ -1318,7 +1352,7 @@ pub fn apply_with_hook(
         )));
     }
     let max = ctx.config.limits.max_file_bytes;
-    preflight(&root, &changes, state_id)?;
+    preflight(&root, &changes, state_id, ctx.label_attribute())?;
 
     let stamp = now.strftime("%Y%m%d-%H%M%S").to_string();
     let backup_name = format!("{id}-{stamp}-{}", &fsx::random_suffix()[..6]);
@@ -1377,7 +1411,7 @@ pub fn apply_with_hook(
                     )));
                 }
             }
-            if let Some(problem) = dir.metadata_problem(name)? {
+            if let Some(problem) = dir.metadata_problem_with(name, ctx.label_attribute())? {
                 return Err(io::Error::other(format!(
                     "{} {problem}; crgp only replaces plain files",
                     c.path
@@ -1393,9 +1427,16 @@ pub fn apply_with_hook(
             } else {
                 None
             };
+            let label = if c.before.is_some() {
+                dir.label(name, ctx.label_attribute())?
+            } else {
+                None
+            };
             Ok(Staged {
                 dir_id: dir.id()?,
                 target_id: dir.entry_id(name)?,
+                label_attr: ctx.label_attribute().to_string(),
+                label,
                 dir,
                 parents: parents.iter().map(|p| p.to_string()).collect(),
                 name: name.to_string(),
@@ -1405,9 +1446,12 @@ pub fn apply_with_hook(
         })();
         match step {
             Ok(s) => {
-                journal
-                    .changes
-                    .push(journal_change(c, s.staged.clone(), s.perms));
+                journal.changes.push(journal_change(
+                    c,
+                    s.staged.clone(),
+                    s.perms,
+                    s.label.as_deref(),
+                ));
                 staged.push(s);
             }
             Err(e) => {
@@ -1428,6 +1472,11 @@ pub fn apply_with_hook(
                 .and_then(|file| {
                     hook(Point::BeforeOwnership { index: i })
                         .and_then(|()| fsx::finish_perms(&file, perms))
+                        .and_then(|()| match s.carried() {
+                            Some((attr, value)) => hook(Point::BeforeLabel { index: i })
+                                .and_then(|()| fsx::carry_label(&file, attr, value)),
+                            None => Ok(()),
+                        })
                 })
                 .and_then(|()| hook(Point::AfterStage { index: i })),
             (Some(text), Some(tmp), None) => s
@@ -1533,9 +1582,19 @@ pub fn apply_with_hook(
             let undone = match (&c.before, &jc.restore_staged) {
                 (Some(text), Some(tmp)) => s
                     .dir
-                    .write_new_with(tmp, text.as_bytes(), s.perms)
-                    .and_then(|()| s.dir.rename(tmp, &s.name))
-                    .and_then(|()| s.dir.sync()),
+                    .create_carrying(tmp, text.as_bytes(), s.perms, s.carried())
+                    .and_then(|()| {
+                        let restored = (|| -> io::Result<()> {
+                            revalidate_undo(&root, s, c, published[index], state_id, max)?;
+                            verify_restore_stage(s, tmp, text)?;
+                            s.dir.rename(tmp, &s.name)?;
+                            s.dir.sync()
+                        })();
+                        if restored.is_err() {
+                            let _ = s.dir.remove_file(tmp);
+                        }
+                        restored
+                    }),
                 (Some(_), None) => Err(io::Error::other("no staging name was journalled")),
                 (None, _) => match s.dir.remove_file(&s.name) {
                     Ok(()) => s.dir.sync(),
@@ -1641,10 +1700,24 @@ fn verify_source(
     if s.dir.entry_id(tmp)? != Some(staged_id) || s.dir.perms(tmp)? != Some(staged_perms) {
         return Err(changed());
     }
-    if s.dir.metadata_problem(tmp)?.is_some() {
+    if s.dir.metadata_problem_with(tmp, &s.label_attr)?.is_some() {
+        return Err(changed());
+    }
+    if c.before.is_some() && s.dir.label(tmp, &s.label_attr)? != s.label {
         return Err(changed());
     }
     if hash_file(&s.dir, tmp, max.max(after.len() as u64))? != Some(sha256(after)) {
+        return Err(changed());
+    }
+    Ok(())
+}
+
+fn verify_restore_stage(s: &Staged, tmp: &str, text: &str) -> io::Result<()> {
+    let changed = || io::Error::other("the restore copy changed before it was published");
+    if s.dir.perms(tmp)? != s.perms || s.dir.label(tmp, &s.label_attr)? != s.label {
+        return Err(changed());
+    }
+    if hash_file(&s.dir, tmp, text.len() as u64)? != Some(sha256(text)) {
         return Err(changed());
     }
     Ok(())
@@ -1670,7 +1743,20 @@ fn revalidate_undo(
             if hash_file(&s.dir, &s.name, max)? != Some(sha256(after)) {
                 return Err(io::Error::other("the file was edited by another writer"));
             }
-            if let Some(problem) = s.dir.metadata_problem(&s.name)? {
+            if c.before.is_some()
+                && (s.dir.perms(&s.name)? != s.perms
+                    || s.dir.label(&s.name, &s.label_attr)? != s.label)
+            {
+                return Err(io::Error::other(
+                    "the file's mode, owner, group or label was changed by another writer",
+                ));
+            }
+            if c.before.is_some()
+                && let Some(problem) = s.dir.inherited_acl_problem()?
+            {
+                return Err(io::Error::other(problem));
+            }
+            if let Some(problem) = s.dir.metadata_problem_with(&s.name, &s.label_attr)? {
                 return Err(io::Error::other(problem));
             }
         }
@@ -1683,7 +1769,12 @@ fn revalidate_undo(
     Ok(())
 }
 
-fn preflight(root: &Dir, changes: &[FileChange], state_id: Option<fsx::DirId>) -> Result<()> {
+fn preflight(
+    root: &Dir,
+    changes: &[FileChange],
+    state_id: Option<fsx::DirId>,
+    label: &str,
+) -> Result<()> {
     for c in changes {
         let (parents, name) = parts_of(&c.path);
         let fail = |e: io::Error| io_err(Path::new(&c.path), e);
@@ -1696,7 +1787,7 @@ fn preflight(root: &Dir, changes: &[FileChange], state_id: Option<fsx::DirId>) -
             }
         };
         if depth == parents.len()
-            && let Some(problem) = dir.metadata_problem(name).map_err(fail)?
+            && let Some(problem) = dir.metadata_problem_with(name, label).map_err(fail)?
         {
             return Err(Error::Refused(format!(
                 "{} {problem}; crgp only replaces plain files, and nothing was written",
@@ -1771,6 +1862,7 @@ pub fn recover_with_hook(
                     &mut journal,
                     state_id,
                     ctx.config.limits.max_file_bytes,
+                    ctx.label_attribute(),
                     hook,
                 )?;
                 if unexpected.is_empty() {
@@ -1830,6 +1922,14 @@ fn damaged(c: &JournalChange) -> String {
     )
 }
 
+struct Seen {
+    parent: fsx::DirId,
+    hash: Option<String>,
+    id: Option<fsx::DirId>,
+    perms: Option<fsx::Perms>,
+    label: Option<Vec<u8>>,
+}
+
 enum Step {
     Keep,
     Write(Vec<u8>),
@@ -1842,6 +1942,7 @@ fn restore(
     journal: &mut Journal,
     state_id: Option<fsx::DirId>,
     max: u64,
+    label: &str,
     hook: &mut dyn FnMut(Point<'_>) -> io::Result<()>,
 ) -> Result<Vec<String>> {
     let backups = |journal: &Journal| -> Result<Dir> {
@@ -1857,7 +1958,7 @@ fn restore(
     };
     let mut unexpected = Vec::new();
     let mut plan: Vec<(Dir, String, Step)> = Vec::new();
-    let mut expected: Vec<(fsx::DirId, Option<String>)> = Vec::new();
+    let mut expected: Vec<Seen> = Vec::new();
     for c in &journal.changes {
         let (parents, name) = parts_of(&c.path);
         let fail = |e: io::Error| io_err(Path::new(&c.path), e);
@@ -1906,7 +2007,7 @@ fn restore(
             }
         };
         if matches!(step, Step::Write(_)) {
-            if let Some(problem) = dir.metadata_problem(name).map_err(fail)? {
+            if let Some(problem) = dir.metadata_problem_with(name, label).map_err(fail)? {
                 unexpected.push(format!("{} {problem}; left for the steward", c.path));
                 continue;
             }
@@ -1916,7 +2017,13 @@ fn restore(
             }
         }
         let parent_id = dir.id().map_err(fail)?;
-        expected.push((parent_id, hash.clone()));
+        expected.push(Seen {
+            parent: parent_id,
+            hash: hash.clone(),
+            id: dir.entry_id(name).map_err(fail)?,
+            perms: dir.perms(name).map_err(fail)?,
+            label: dir.label(name, label).map_err(fail)?,
+        });
         plan.push((dir, name.to_string(), step));
     }
     if !unexpected.is_empty() {
@@ -1928,16 +2035,17 @@ fn restore(
     }
     write_journal(state, journal)?;
     let mut conflicts = Vec::new();
-    for ((c, (dir, name, step)), (parent_id, before)) in
-        journal.changes.iter().zip(&plan).zip(&expected)
-    {
+    for ((c, (dir, name, step)), seen) in journal.changes.iter().zip(&plan).zip(&expected) {
         let fail = |e: io::Error| io_err(Path::new(&c.path), e);
         let parents: Vec<&str> = parts_of(&c.path).0;
         let unchanged = |dir: &Dir| -> io::Result<bool> {
             let parent = fsx::open_guarded(root, &parents, false, state_id)?;
-            Ok(parent.id()? == *parent_id
-                && hash_file(dir, name, max)? == *before
-                && dir.metadata_problem(name)?.is_none())
+            Ok(parent.id()? == seen.parent
+                && dir.entry_id(name)? == seen.id
+                && dir.perms(name)? == seen.perms
+                && dir.label(name, label)? == seen.label
+                && hash_file(dir, name, max)? == seen.hash
+                && dir.metadata_problem_with(name, label)?.is_none())
         };
         let conflict = || format!("{} changed during recovery; left for the steward", c.path);
         match step {
@@ -1950,15 +2058,23 @@ fn restore(
                 dir.remove_file(name).map_err(fail)?;
             }
             Step::Write(bytes) => {
+                if let Some(problem) = dir.inherited_acl_problem().map_err(fail)? {
+                    conflicts.push(format!("{}: {problem}; left for the steward", c.path));
+                    continue;
+                }
                 let tmp = c.restore_staged.as_deref().unwrap_or_default();
-                dir.write_new_with(
-                    tmp,
-                    bytes,
-                    c.base_perms.as_ref().and_then(JournalPerms::perms),
-                )
-                .map_err(fail)?;
+                let perms = c.base_perms.as_ref().and_then(JournalPerms::perms);
+                let base_label = c.base_label.as_deref().and_then(hex_decode);
+                dir.create_carrying(tmp, bytes, perms, base_label.as_deref().map(|v| (label, v)))
+                    .map_err(fail)?;
+                let staged_id = dir.entry_id(tmp).map_err(fail)?;
                 hook(Point::RestoreStaged { path: &c.path }).map_err(fail)?;
-                if !unchanged(dir).map_err(fail)? {
+                let staged_intact = dir.entry_id(tmp).map_err(fail)? == staged_id
+                    && (perms.is_none() || dir.perms(tmp).map_err(fail)? == perms)
+                    && dir.label(tmp, label).map_err(fail)? == base_label
+                    && hash_file(dir, tmp, bytes.len() as u64).map_err(fail)?
+                        == Some(sha256_bytes(bytes));
+                if !staged_intact || !unchanged(dir).map_err(fail)? {
                     conflicts.push(conflict());
                     continue;
                 }
