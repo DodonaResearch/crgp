@@ -50,36 +50,50 @@ mod mac_acl {
         fn acl_free(object: *mut c_void) -> c_int;
     }
 
-    pub fn has_extended_acl<Fd: AsFd>(fd: Fd) -> bool {
+    const EINVAL: i32 = 22;
+
+    pub fn has_extended_acl<Fd: AsFd>(fd: Fd) -> std::io::Result<bool> {
         let raw = fd.as_fd().as_raw_fd();
         unsafe {
             let acl = acl_get_fd_np(raw, ACL_TYPE_EXTENDED);
             if acl.is_null() {
-                return false;
+                let err = std::io::Error::last_os_error();
+                return if err.kind() == std::io::ErrorKind::NotFound {
+                    Ok(false)
+                } else {
+                    Err(err)
+                };
             }
             let mut entry: AclEntry = std::ptr::null_mut();
-            let found = acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) == 0;
+            let result = acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry);
+            let err = std::io::Error::last_os_error();
             acl_free(acl);
-            found
+            match result {
+                0 => Ok(true),
+                _ if err.raw_os_error() == Some(EINVAL) => Ok(false),
+                _ => Err(err),
+            }
         }
     }
 }
 
 #[cfg(target_os = "macos")]
-fn has_acl<Fd: AsFd>(fd: Fd) -> bool {
+fn has_acl<Fd: AsFd>(fd: Fd) -> io::Result<bool> {
     mac_acl::has_extended_acl(fd)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn has_acl<Fd: AsFd>(fd: Fd) -> bool {
-    xattr_names(&fd).is_ok_and(|names| names.iter().any(|n| n == "system.posix_acl_access"))
+fn has_acl<Fd: AsFd>(fd: Fd) -> io::Result<bool> {
+    Ok(xattr_names(&fd)?
+        .iter()
+        .any(|n| n == "system.posix_acl_access"))
 }
 
 fn security_problem<Fd: AsFd>(fd: Fd, special: bool) -> io::Result<Option<String>> {
     if special {
         return Ok(Some("has a setuid, setgid or sticky bit".into()));
     }
-    if has_acl(&fd) {
+    if has_acl(&fd)? {
         return Ok(Some("has an access control list".into()));
     }
     let names: Vec<String> = xattr_names(&fd)?
@@ -514,7 +528,7 @@ impl Dir {
     pub fn inherited_acl_problem(&self) -> io::Result<Option<String>> {
         let names = xattr_names(&self.fd)?;
         let default_acl = names.iter().any(|n| n == "system.posix_acl_default");
-        if default_acl || (cfg!(target_os = "macos") && has_acl(&self.fd)) {
+        if default_acl || (cfg!(target_os = "macos") && has_acl(&self.fd)?) {
             return Ok(Some(
                 "its folder carries an access control list that a new file would inherit".into(),
             ));
