@@ -150,7 +150,17 @@ is the index plus every file it names.
    `propose` runs. A proposal that cannot be read is reported and left as it is.
 
 `crgp review recover` restores the files an interrupted apply touched from its backups,
-or finishes recording an apply that had committed but not yet been archived.
+or finishes recording an apply that had committed but not yet been archived. The journal
+records each file's hash before and after the apply, so recovery leaves untouched files
+alone, and reports any file whose content is neither, without overwriting it. A proposal
+whose journal would be too large for recovery to read is refused before anything is
+written.
+
+On first use `crgp` writes the context's identity (a random id plus the root folder's
+device and inode numbers) into the state folder, and records it in every journal. Every
+decision, and recovery, is refused if the context opened does not match, so two contexts
+can never share one state folder. The state folder may not be, contain or overlap the
+context root, its root files or its scope folders.
 
 Every state change records a `decided` timestamp.
 
