@@ -7,8 +7,8 @@ and lists the rules that apply alongside each schema but cannot be expressed in 
 
 | Schema | Location | `$id` |
 |---|---|---|
-| Proposal record | [schema/2026-12-05/proposal.schema.json](../../schema/2026-12-05/proposal.schema.json) | `https://xowx.org/crgp/schema/2026-12-05/proposal.schema.json` |
-| Frontmatter | [schema/2026-12-05/frontmatter.schema.json](../../schema/2026-12-05/frontmatter.schema.json) | `https://xowx.org/crgp/schema/2026-12-05/frontmatter.schema.json` |
+| Proposal record | [schema/2026-12-05/proposal.schema.json](../../schema/2026-12-05/proposal.schema.json) | `https://dodonaresearch.com/crgp/schema/2026-12-05/proposal.schema.json` |
+| Frontmatter | [schema/2026-12-05/frontmatter.schema.json](../../schema/2026-12-05/frontmatter.schema.json) | `https://dodonaresearch.com/crgp/schema/2026-12-05/frontmatter.schema.json` |
 
 A copy of each schema also sits at the root of the `schema/` folder, for implementations
 that validate against the current version.
