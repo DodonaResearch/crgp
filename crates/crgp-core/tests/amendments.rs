@@ -1494,3 +1494,52 @@ fn a_prepared_journal_whose_cleanup_fails_stays_retryable() {
     assert!(!locked.join(".crgp-stage-abc").exists());
     assert!(journal_files(&ctx).is_empty());
 }
+
+#[test]
+fn an_in_context_state_path_never_follows_a_symlink() {
+    let (dir, ctx) = scaffolded();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("cache")).unwrap();
+    for state in [
+        "cache/state".to_string(),
+        dir.path()
+            .join("cache/state")
+            .to_string_lossy()
+            .into_owned(),
+    ] {
+        let linked = with_limits(&ctx, |c| c.state = state.clone());
+        assert!(matches!(
+            linked.state_location(),
+            crgp_core::config::StateLocation::Inside(_)
+        ));
+        let err = amend::propose_replacements(
+            &linked,
+            &[("ORCHESTRATE.md".into(), "# Changed\n".into())],
+            None,
+            &now(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{state}: {err}");
+        assert_eq!(
+            std::fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "{state}"
+        );
+    }
+}
+
+#[test]
+fn operations_stay_on_the_root_that_was_opened() {
+    let (dir, ctx) = scaffolded();
+    let moved = dir.path().with_extension("moved");
+    std::fs::rename(dir.path(), &moved).unwrap();
+    std::fs::create_dir(dir.path()).unwrap();
+    std::fs::write(dir.path().join("crgp.toml"), "index = \"OTHER.md\"\n").unwrap();
+    assert_eq!(ctx.config.index, "OPERATIONS.md");
+    let report = check(&ctx, today()).unwrap();
+    assert!(report.ok(), "{:?}", report.errors);
+    propose_edit(&ctx, "ORCHESTRATE.md", "Rule.", |t| format!("{t}\nRule.\n"));
+    assert!(moved.join(".crgp/proposals").is_dir());
+    assert!(!dir.path().join(".crgp").exists());
+    std::fs::remove_dir_all(&moved).unwrap();
+}
