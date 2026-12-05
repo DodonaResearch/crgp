@@ -39,6 +39,7 @@ pub struct Limits {
     pub max_search_results: usize,
     pub max_route_results: usize,
     pub mcp_concurrency: usize,
+    pub max_response_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -78,6 +79,7 @@ impl Default for Limits {
             max_search_results: 200,
             max_route_results: 20,
             mcp_concurrency: 2,
+            max_response_bytes: 8_388_608,
         }
     }
 }
@@ -222,6 +224,7 @@ impl Context {
             *ctx.state_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(dir));
         }
         ctx.validate_state()?;
+        ctx.validate_root_files()?;
         Ok(ctx)
     }
 
@@ -300,6 +303,43 @@ impl Context {
             Some(dir) => dir.try_clone(),
             None => open_root_handle(&self.root).map(|(_, dir)| dir),
         }
+    }
+
+    fn validate_root_files(&self) -> Result<()> {
+        let files = self.root_files();
+        for (i, a) in files.iter().enumerate() {
+            for b in &files[i + 1..] {
+                if a == b || a.to_lowercase() == b.to_lowercase() {
+                    return Err(Error::Config(format!(
+                        "index and orchestration both name {a}; give each its own file"
+                    )));
+                }
+            }
+        }
+        let Some(root) = &self.handle else {
+            return Ok(());
+        };
+        let ids: Vec<(&str, Option<Id>)> = files
+            .iter()
+            .map(|rel| {
+                let (parents, name) = crate::fsx::split(rel);
+                let id = root
+                    .sub_path(&parents.join("/"), false)
+                    .ok()
+                    .and_then(|dir| dir.entry_id(name).ok().flatten());
+                (*rel, id)
+            })
+            .collect();
+        for (i, (a, ida)) in ids.iter().enumerate() {
+            for (b, idb) in &ids[i + 1..] {
+                if ida.is_some() && ida == idb {
+                    return Err(Error::Config(format!(
+                        "{a} and {b} are the same file; give the index and orchestration their own files"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn validate_state(&self) -> Result<()> {
@@ -432,6 +472,7 @@ fn validate_limits(limits: &Limits) -> Result<()> {
         ("max_search_results", limits.max_search_results as u64),
         ("max_route_results", limits.max_route_results as u64),
         ("mcp_concurrency", limits.mcp_concurrency as u64),
+        ("max_response_bytes", limits.max_response_bytes),
     ];
     for (name, value) in positive {
         if value == 0 {
