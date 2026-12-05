@@ -1,0 +1,482 @@
+use std::ffi::CStr;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
+use std::path::{Component, Path};
+
+use rustix::fs::{
+    AtFlags, CWD, FileType, FlockOperation, Mode, OFlags, flock, fstat, fsync, mkdirat, openat,
+    renameat, statat, unlinkat,
+};
+
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub kind: EntryKind,
+    pub id: (u64, u64),
+}
+
+#[derive(Debug)]
+pub enum ReadError {
+    Missing,
+    Symlink,
+    NotRegular,
+    TooLarge(u64),
+    Io(io::Error),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadError::Missing => write!(f, "does not exist"),
+            ReadError::Symlink => {
+                write!(f, "is a symbolic link; context files must be regular files")
+            }
+            ReadError::NotRegular => write!(f, "is not a regular file"),
+            ReadError::TooLarge(limit) => write!(f, "is larger than the {limit} byte limit"),
+            ReadError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+pub fn file_mode() -> Mode {
+    Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH
+}
+
+pub fn dir_mode() -> Mode {
+    Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH
+}
+
+pub fn private_dir_mode() -> Mode {
+    Mode::RWXU
+}
+
+fn kind_of(file_type: FileType) -> EntryKind {
+    match file_type {
+        FileType::RegularFile => EntryKind::File,
+        FileType::Directory => EntryKind::Dir,
+        FileType::Symlink => EntryKind::Symlink,
+        _ => EntryKind::Other,
+    }
+}
+
+fn symlink_error(name: &str) -> io::Error {
+    io::Error::other(format!("{name} is a symbolic link; refusing to follow it"))
+}
+
+fn check_name(name: &str) -> io::Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name:?} is not a single path component"),
+        ));
+    }
+    Ok(())
+}
+
+pub fn random_suffix() -> String {
+    let mut bytes = [0u8; 12];
+    if getrandom::fill(&mut bytes).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        bytes[..8].copy_from_slice(&(nanos as u64).to_le_bytes());
+        bytes[8..].copy_from_slice(&std::process::id().to_le_bytes());
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[derive(Debug)]
+pub struct Dir {
+    fd: OwnedFd,
+}
+
+impl Dir {
+    pub fn open_root(path: &Path) -> io::Result<Dir> {
+        let real = std::fs::canonicalize(path)?;
+        let fd = openat(CWD, &real, DIR_FLAGS, Mode::empty())?;
+        Ok(Dir { fd })
+    }
+
+    pub fn open_absolute(path: &Path, create: bool) -> io::Result<Dir> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not absolute", path.display()),
+            ));
+        }
+        let mut dir = Dir {
+            fd: openat(CWD, "/", DIR_FLAGS, Mode::empty())?,
+        };
+        for component in path.components() {
+            match component {
+                Component::RootDir => {}
+                Component::Normal(name) => {
+                    let name = name.to_str().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "path is not UTF-8")
+                    })?;
+                    dir = if create {
+                        dir.create_dir(name, private_dir_mode())?
+                    } else {
+                        dir.sub(name)?
+                    };
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{} must not contain '.' or '..'", path.display()),
+                    ));
+                }
+            }
+        }
+        Ok(dir)
+    }
+
+    pub fn try_clone(&self) -> io::Result<Dir> {
+        Ok(Dir {
+            fd: self.fd.try_clone()?,
+        })
+    }
+
+    pub fn id(&self) -> io::Result<(u64, u64)> {
+        let st = fstat(&self.fd)?;
+        Ok((st.st_dev as u64, st.st_ino as u64))
+    }
+
+    pub fn kind(&self, name: &str) -> io::Result<Option<EntryKind>> {
+        check_name(name)?;
+        match statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => Ok(Some(kind_of(FileType::from_raw_mode(st.st_mode)))),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn sub(&self, name: &str) -> io::Result<Dir> {
+        check_name(name)?;
+        match self.kind(name)? {
+            Some(EntryKind::Symlink) => Err(symlink_error(name)),
+            Some(EntryKind::Dir) => Ok(Dir {
+                fd: openat(&self.fd, name, DIR_FLAGS, Mode::empty())?,
+            }),
+            Some(_) => Err(io::Error::other(format!("{name} is not a directory"))),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{name} does not exist"),
+            )),
+        }
+    }
+
+    pub fn create_dir(&self, name: &str, mode: Mode) -> io::Result<Dir> {
+        check_name(name)?;
+        match mkdirat(&self.fd, name, mode) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => self.sub(name),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn mkdir_exclusive(&self, name: &str, mode: Mode) -> io::Result<bool> {
+        check_name(name)?;
+        match mkdirat(&self.fd, name, mode) {
+            Ok(()) => Ok(true),
+            Err(rustix::io::Errno::EXIST) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn sub_path(&self, rel: &str, create: bool) -> io::Result<Dir> {
+        let mut dir = self.try_clone()?;
+        for part in rel.split('/').filter(|p| !p.is_empty()) {
+            dir = if create {
+                dir.create_dir(part, dir_mode())?
+            } else {
+                dir.sub(part)?
+            };
+        }
+        Ok(dir)
+    }
+
+    pub fn entries(&self) -> io::Result<Vec<Entry>> {
+        let mut reader = rustix::fs::Dir::read_from(&self.fd)?;
+        let mut out = Vec::new();
+        while let Some(entry) = reader.read() {
+            let entry = entry?;
+            let raw: &CStr = entry.file_name();
+            let bytes = raw.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            let Ok(name) = std::str::from_utf8(bytes) else {
+                out.push(Entry {
+                    name: String::from_utf8_lossy(bytes).into_owned(),
+                    kind: EntryKind::Other,
+                    id: (0, 0),
+                });
+                continue;
+            };
+            let st = statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            out.push(Entry {
+                name: name.to_string(),
+                kind: kind_of(FileType::from_raw_mode(st.st_mode)),
+                id: (st.st_dev as u64, st.st_ino as u64),
+            });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    pub fn read_file(&self, name: &str, max: u64) -> Result<Vec<u8>, ReadError> {
+        check_name(name).map_err(ReadError::Io)?;
+        match self.kind(name).map_err(ReadError::Io)? {
+            None => return Err(ReadError::Missing),
+            Some(EntryKind::Symlink) => return Err(ReadError::Symlink),
+            Some(EntryKind::File) => {}
+            Some(_) => return Err(ReadError::NotRegular),
+        }
+        let fd = openat(
+            &self.fd,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|e| ReadError::Io(e.into()))?;
+        let st = fstat(&fd).map_err(|e| ReadError::Io(e.into()))?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(ReadError::NotRegular);
+        }
+        if st.st_size as u64 > max {
+            return Err(ReadError::TooLarge(max));
+        }
+        let mut data = Vec::new();
+        File::from(fd)
+            .take(max.saturating_add(1))
+            .read_to_end(&mut data)
+            .map_err(ReadError::Io)?;
+        if data.len() as u64 > max {
+            return Err(ReadError::TooLarge(max));
+        }
+        Ok(data)
+    }
+
+    pub fn write_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        check_name(name)?;
+        let fd = openat(
+            &self.fd,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            file_mode(),
+        )?;
+        let mut file = File::from(fd);
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    pub fn stage(&self, bytes: &[u8]) -> io::Result<String> {
+        loop {
+            let name = format!(".crgp-stage-{}", random_suffix());
+            match self.write_new(&name, bytes) {
+                Ok(()) => return Ok(name),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub fn write_atomic(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        check_name(name)?;
+        match self.kind(name)? {
+            None | Some(EntryKind::File) => {}
+            Some(EntryKind::Symlink) => return Err(symlink_error(name)),
+            Some(_) => return Err(io::Error::other(format!("{name} is not a regular file"))),
+        }
+        let staged = self.stage(bytes)?;
+        if let Err(e) = self.rename(&staged, name) {
+            let _ = self.remove_file(&staged);
+            return Err(e);
+        }
+        self.sync()
+    }
+
+    pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        check_name(from)?;
+        check_name(to)?;
+        renameat(&self.fd, from, &self.fd, to)?;
+        Ok(())
+    }
+
+    pub fn rename_into(&self, from: &str, other: &Dir, to: &str) -> io::Result<()> {
+        check_name(from)?;
+        check_name(to)?;
+        renameat(&self.fd, from, &other.fd, to)?;
+        Ok(())
+    }
+
+    pub fn remove_file(&self, name: &str) -> io::Result<()> {
+        check_name(name)?;
+        match self.kind(name)? {
+            Some(EntryKind::File) => Ok(unlinkat(&self.fd, name, AtFlags::empty())?),
+            Some(EntryKind::Symlink) => Err(symlink_error(name)),
+            Some(_) => Err(io::Error::other(format!("{name} is not a regular file"))),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{name} does not exist"),
+            )),
+        }
+    }
+
+    pub fn remove_tree(&self, name: &str) -> io::Result<()> {
+        check_name(name)?;
+        match self.kind(name)? {
+            Some(EntryKind::Dir) => {
+                let sub = self.sub(name)?;
+                for entry in sub.entries()? {
+                    match entry.kind {
+                        EntryKind::Dir => sub.remove_tree(&entry.name)?,
+                        _ => unlinkat(&sub.fd, entry.name.as_str(), AtFlags::empty())?,
+                    }
+                }
+                Ok(unlinkat(&self.fd, name, AtFlags::REMOVEDIR)?)
+            }
+            Some(_) => Ok(unlinkat(&self.fd, name, AtFlags::empty())?),
+            None => Ok(()),
+        }
+    }
+
+    pub fn sync(&self) -> io::Result<()> {
+        Ok(fsync(&self.fd)?)
+    }
+
+    pub fn lock(&self, name: &str) -> io::Result<Lock> {
+        check_name(name)?;
+        if self.kind(name)? == Some(EntryKind::Symlink) {
+            return Err(symlink_error(name));
+        }
+        let fd = openat(
+            &self.fd,
+            name,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        flock(&fd, FlockOperation::LockExclusive)?;
+        Ok(Lock { _fd: fd })
+    }
+}
+
+#[derive(Debug)]
+pub struct Lock {
+    _fd: OwnedFd,
+}
+
+pub fn split(rel: &str) -> (Vec<&str>, &str) {
+    let mut parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+    let name = parts.pop().unwrap_or("");
+    (parts, name)
+}
+
+pub fn parent_of(root: &Dir, rel: &str, create: bool) -> io::Result<(Dir, String)> {
+    let (parents, name) = split(rel);
+    let dir = root.sub_path(&parents.join("/"), create)?;
+    Ok((dir, name.to_string()))
+}
+
+pub fn read_rel(root: &Dir, rel: &str, max: u64) -> Result<Vec<u8>, ReadError> {
+    let (dir, name) = match parent_of(root, rel, false) {
+        Ok(found) => found,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(ReadError::Missing),
+        Err(e) if e.to_string().contains("symbolic link") => return Err(ReadError::Symlink),
+        Err(e) => return Err(ReadError::Io(e)),
+    };
+    dir.read_file(&name, max)
+}
+
+pub fn kind_rel(root: &Dir, rel: &str) -> Option<EntryKind> {
+    let (parents, name) = split(rel);
+    if name.is_empty() {
+        return Some(EntryKind::Dir);
+    }
+    let dir = root.sub_path(&parents.join("/"), false).ok()?;
+    dir.kind(name).ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_writes_never_follow_a_planted_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.txt");
+        std::fs::write(&victim, "original").unwrap();
+        std::os::unix::fs::symlink(&victim, root.path().join("planted")).unwrap();
+        let dir = Dir::open_root(root.path()).unwrap();
+        assert!(dir.write_new("planted", b"evil").is_err());
+        assert!(dir.write_atomic("planted", b"evil").is_err());
+        assert!(dir.read_file("planted", 100).is_err());
+        assert!(dir.remove_file("planted").is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
+    }
+
+    #[test]
+    fn symlinked_directories_are_refused_at_every_component() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("x.md"), "outside").unwrap();
+        std::fs::create_dir(root.path().join("real")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("real/linked")).unwrap();
+        let dir = Dir::open_root(root.path()).unwrap();
+        assert!(matches!(
+            read_rel(&dir, "real/linked/x.md", 100),
+            Err(ReadError::Symlink)
+        ));
+        assert!(dir.sub_path("real/linked", true).is_err());
+        assert!(parent_of(&dir, "real/linked/new.md", true).is_err());
+        assert!(!outside.path().join("new.md").exists());
+    }
+
+    #[test]
+    fn atomic_writes_replace_and_leave_no_staging_files() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_root(root.path()).unwrap();
+        dir.write_atomic("a.md", b"one").unwrap();
+        dir.write_atomic("a.md", b"two").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a.md")).unwrap(),
+            "two"
+        );
+        let names: Vec<String> = dir.entries().unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, vec!["a.md"]);
+    }
+
+    #[test]
+    fn reads_are_bounded() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("big.md"), vec![b'a'; 64]).unwrap();
+        let dir = Dir::open_root(root.path()).unwrap();
+        assert!(matches!(
+            dir.read_file("big.md", 10),
+            Err(ReadError::TooLarge(10))
+        ));
+        assert_eq!(dir.read_file("big.md", 64).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn random_suffixes_differ() {
+        assert_ne!(random_suffix(), random_suffix());
+        assert_eq!(random_suffix().len(), 24);
+    }
+}
