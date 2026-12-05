@@ -162,8 +162,9 @@ decision, and recovery, is refused if the context opened does not match, so two 
 can never share one state folder. The identity file is staged, synced and published with
 a no-replace rename, and `crgp` never overwrites one it cannot read: it stops and says how
 to recover. The state folder may not be, contain or overlap the context root, its root
-files or its scope folders, compared both by resolved path and by the identity of every
-existing folder.
+files or its scope folders. Overlap is checked by path and, in both directions, by the
+device and inode numbers of every existing folder, so case aliases on case-insensitive
+volumes are caught too.
 
 Every state change records a `decided` timestamp.
 
@@ -209,10 +210,15 @@ banned_chars = []
 
 * Paths are relative to the context root. `state` may also be absolute or start with
   `~`; it holds proposals, backups, the apply journal and the archive of decided
-  proposals. Symbolic links above the state folder, such as `/tmp` or `/var` on macOS,
-  are resolved once when the context is opened; the state folder itself and everything
-  below it are never reached through a symbolic link. The same resolution applies to the
-  context root.
+  proposals.
+* **Trust boundary.** You must trust the folders above the configured context root, and
+  above an external absolute state folder: `crgp` resolves links there once, with normal
+  filesystem semantics, so system links such as `/tmp` and `/var` on macOS work. From the
+  context root downwards every component is opened without following links: the root
+  itself (a root that is a symbolic link is refused), every context file, and a state
+  folder configured inside the context, whether written as a relative path or as an
+  absolute path that lands inside the root. `crgp.toml` is read through the same pinned
+  root handle that every operation then uses.
 * `crgp` never follows a symbolic link inside the context, never reads or writes a file
   with more than one hard link, and never reads the state folder as part of the context,
   whatever name it is reached by.
