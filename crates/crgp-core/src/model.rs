@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 use crate::frontmatter::{self, Fields};
 use crate::fsx::{self, ReadError};
 use crate::paths::scoped_rel;
-use crate::snapshot::{Snapshot, open_root};
+use crate::snapshot::{Snapshot, open_root, state_id};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -113,7 +113,8 @@ pub fn context_files(ctx: &Context) -> Result<Vec<ContextFile>> {
 pub fn read_context_file(ctx: &Context, rel: &str) -> Result<String> {
     let clean = scoped_rel(ctx, rel)?;
     let root = open_root(ctx)?;
-    match fsx::read_rel(&root, &clean, ctx.config.limits.max_file_bytes) {
+    let state = state_id(ctx, &root);
+    match fsx::read_guarded(&root, &clean, ctx.config.limits.max_file_bytes, state) {
         Ok(bytes) => String::from_utf8(bytes)
             .map_err(|_| Error::Path(format!("{clean:?} is not valid UTF-8"))),
         Err(ReadError::Io(e)) => Err(Error::Io {

@@ -13,6 +13,13 @@ pub struct SnapEntry {
     pub content: std::result::Result<String, String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lookup<'a> {
+    Missing,
+    Unreadable(&'a str),
+    Text(&'a str),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub entries: Vec<SnapEntry>,
@@ -34,7 +41,7 @@ pub fn open_root(ctx: &Context) -> Result<Dir> {
     })
 }
 
-fn state_id(ctx: &Context, root: &Dir) -> Option<(u64, u64)> {
+pub fn state_id(ctx: &Context, root: &Dir) -> Option<(u64, u64)> {
     let dir = match ctx.state_rel() {
         Some(rel) if !rel.is_empty() => root.sub_path(&rel, false).ok()?,
         _ => Dir::open_absolute(&ctx.state_dir(), false).ok()?,
@@ -123,18 +130,27 @@ impl Snapshot {
     }
 
     pub fn take_from(ctx: &Context, root: &Dir) -> Result<Snapshot> {
+        Snapshot::take_guarded(ctx, root, state_id(ctx, root))
+    }
+
+    pub(crate) fn take_guarded(
+        ctx: &Context,
+        root: &Dir,
+        state: Option<fsx::DirId>,
+    ) -> Result<Snapshot> {
         let mut walker = Walker {
             ctx,
-            state: state_id(ctx, root),
+            state,
             state_rel: ctx.state_rel().filter(|s| !s.is_empty()),
             count: 0,
             entries: Vec::new(),
             truncated: false,
         };
         for scope in ctx.scope_dirs() {
-            match root.sub_path(scope, false) {
+            let parts: Vec<&str> = scope.split('/').collect();
+            match fsx::open_guarded(root, &parts, false, state) {
                 Ok(dir) => walker.walk(&dir, scope)?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound || fsx::is_inside_state(&e) => {}
                 Err(e) => walker.entries.push(SnapEntry {
                     rel: scope.to_string(),
                     content: Err(e.to_string()),
@@ -146,7 +162,7 @@ impl Snapshot {
             missing: Vec::new(),
         };
         for rel in ctx.root_files() {
-            match fsx::read_rel(root, rel, ctx.config.limits.max_file_bytes) {
+            match fsx::read_guarded(root, rel, ctx.config.limits.max_file_bytes, state) {
                 Ok(bytes) => snap.entries.push(SnapEntry {
                     rel: rel.to_string(),
                     content: decode(bytes),
@@ -166,6 +182,19 @@ impl Snapshot {
             .iter()
             .find(|e| e.rel == rel)
             .and_then(|e| e.content.as_deref().ok())
+    }
+
+    pub fn lookup(&self, rel: &str) -> Lookup<'_> {
+        match self.entries.iter().find(|e| e.rel == rel) {
+            None => Lookup::Missing,
+            Some(SnapEntry {
+                content: Ok(text), ..
+            }) => Lookup::Text(text),
+            Some(SnapEntry {
+                content: Err(problem),
+                ..
+            }) => Lookup::Unreadable(problem),
+        }
     }
 
     pub fn contains(&self, rel: &str) -> bool {
@@ -247,5 +276,68 @@ impl Snapshot {
             entries: scoped,
             missing,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn write(root: &Path, rel: &str, text: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn fixture() -> (tempfile::TempDir, Context, Dir) {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "OPERATIONS.md", "# Index\n");
+        write(dir.path(), "ORCHESTRATE.md", "# Conduct\n");
+        write(dir.path(), "ops/a.md", "a\n");
+        write(dir.path(), "ops/projects/README.md", "readme\n");
+        let ctx = Context::with_config(dir.path(), Config::default()).unwrap();
+        let root = Dir::open_root(dir.path()).unwrap();
+        (dir, ctx, root)
+    }
+
+    #[test]
+    fn directories_matching_the_state_identity_are_skipped_under_any_name() {
+        let (_dir, ctx, root) = fixture();
+        let alias = root.sub_path("ops/projects", false).unwrap().id().unwrap();
+        let snap = Snapshot::take_guarded(&ctx, &root, Some(alias)).unwrap();
+        assert!(snap.text("ops/a.md").is_some());
+        assert!(!snap.contains("ops/projects/README.md"));
+        assert!(matches!(
+            fsx::read_guarded(&root, "ops/projects/README.md", 100, Some(alias)),
+            Err(ReadError::InsideState)
+        ));
+    }
+
+    #[test]
+    fn a_scope_root_matching_the_state_identity_is_never_read() {
+        let (_dir, ctx, root) = fixture();
+        let alias = root.sub_path("ops", false).unwrap().id().unwrap();
+        let snap = Snapshot::take_guarded(&ctx, &root, Some(alias)).unwrap();
+        assert!(snap.entries.iter().all(|e| !e.rel.starts_with("ops/")));
+        assert!(snap.text("OPERATIONS.md").is_some());
+    }
+
+    #[test]
+    fn hard_linked_files_are_problems() {
+        let (dir, ctx, root) = fixture();
+        let outside = tempfile::tempdir_in(dir.path()).unwrap();
+        std::fs::write(outside.path().join("secret.md"), "secret").unwrap();
+        std::fs::hard_link(
+            outside.path().join("secret.md"),
+            dir.path().join("ops/linked.md"),
+        )
+        .unwrap();
+        let snap = Snapshot::take_from(&ctx, &root).unwrap();
+        assert!(
+            matches!(snap.lookup("ops/linked.md"), Lookup::Unreadable(p) if p.contains("hard link"))
+        );
+        assert_eq!(snap.lookup("ops/missing.md"), Lookup::Missing);
+        assert_eq!(snap.lookup("ops/a.md"), Lookup::Text("a\n"));
     }
 }
