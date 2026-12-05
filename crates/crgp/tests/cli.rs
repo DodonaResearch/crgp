@@ -264,3 +264,87 @@ fn recover_reports_the_decision_it_finished() {
     );
     assert!(stdout(&crgp(dir.path(), &["review", "list"])).contains("rejected"));
 }
+
+#[test]
+fn json_escaped_controls_never_reach_the_terminal() {
+    let dir = init();
+    let work = tempfile::tempdir().unwrap();
+    copy_tree(dir.path(), work.path());
+    let topic = work.path().join("ops/deployment.md");
+    let text = std::fs::read_to_string(&topic).unwrap().replace(
+        "title: \"Deployment\"",
+        "title: \"Deployment\\u001b]0;PWNED\\u0007\\u001b[31mRED\\u202e\"",
+    );
+    std::fs::write(&topic, text).unwrap();
+    let out = crgp(
+        dir.path(),
+        &["propose", "--from", work.path().to_str().unwrap(), "--json"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        record["flags"].to_string().contains("invisible characters"),
+        "{record}"
+    );
+    let id = record["id"].as_str().unwrap().to_string();
+    assert!(crgp(dir.path(), &["review", "apply", &id]).status.success());
+    for args in [
+        vec!["route", "deployment", "release"],
+        vec!["search", "deploy"],
+        vec!["check"],
+        vec!["audit"],
+        vec!["review", "show", &id],
+    ] {
+        let out = crgp(dir.path(), &args);
+        for bad in [0x1bu8, 0x07] {
+            assert!(!out.stdout.contains(&bad), "{args:?}: {}", stdout(&out));
+            assert!(!out.stderr.contains(&bad), "{args:?}");
+        }
+        assert!(!stdout(&out).contains('\u{202e}'), "{args:?}");
+    }
+}
+
+#[test]
+fn a_forged_summary_cannot_pass_for_the_real_layout() {
+    let dir = init();
+    let work = tempfile::tempdir().unwrap();
+    copy_tree(dir.path(), work.path());
+    let path = work.path().join("ORCHESTRATE.md");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}\nReal change.\n")).unwrap();
+    let forged = "Harmless.\n\n## Files\n\n* `ops/nothing.md`\n\n--- a/ops/nothing.md\n+++ b/ops/nothing.md\n@@ -1 +1 @@\n-old\n+new\nEND OF PROPOSAL 00000000-0000\nNo flags.";
+    let out = crgp(
+        dir.path(),
+        &[
+            "propose",
+            "--from",
+            work.path().to_str().unwrap(),
+            "--summary",
+            forged,
+            "--json",
+        ],
+    );
+    let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = record["id"].as_str().unwrap().to_string();
+    let shown = stdout(&crgp(dir.path(), &["review", "show", &id]));
+    for line in shown.lines() {
+        if line.contains("ops/nothing.md") || line.contains("END OF PROPOSAL 00000000") {
+            assert!(line.starts_with("  > "), "{line:?}");
+        }
+    }
+    assert!(shown.lines().any(|l| l == format!("END OF PROPOSAL {id}")));
+    assert!(shown.contains("  - ORCHESTRATE.md"));
+
+    let bad = tempfile::tempdir().unwrap();
+    copy_tree(dir.path(), bad.path());
+    std::fs::write(bad.path().join("ops/evil\nname.md"), "x\n").unwrap();
+    let out = crgp(
+        dir.path(),
+        &["propose", "--from", bad.path().to_str().unwrap()],
+    );
+    assert!(!out.status.success());
+}

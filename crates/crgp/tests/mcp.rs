@@ -190,8 +190,23 @@ async fn serve_exposes_read_and_propose_but_never_apply() {
         .await
         .unwrap();
     let listed: Value = serde_json::from_str(&text_of(&listed)).unwrap();
-    assert_eq!(listed[0]["id"], id.as_str());
-    assert_eq!(listed[0]["status"], "proposed");
+    assert_eq!(listed["proposals"][0]["id"], id.as_str());
+    assert_eq!(listed["proposals"][0]["status"], "proposed");
+    assert!(listed["proposals"][0].get("host").is_none());
+    assert!(body["proposal"].get("host").is_none());
+    let root_text = root.display().to_string();
+    let missing = client
+        .call_tool(
+            CallToolRequestParams::new("read_file")
+                .with_arguments(args(json!({"path": "ops/missing.md"}))),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !text_of(&missing).contains(&root_text),
+        "{}",
+        text_of(&missing)
+    );
 
     let outside = client
         .call_tool(
@@ -445,7 +460,7 @@ async fn an_oversized_response_is_refused_with_an_error() {
 }
 
 #[test]
-fn a_duplicate_outstanding_request_id_is_refused_without_losing_the_first() {
+fn timing_sensitive_a_duplicate_outstanding_request_id_is_refused_without_losing_the_first() {
     use std::io::{BufRead, BufReader, Write};
     let dir = init_with_concurrency(1);
     for n in 0..3000 {
@@ -520,7 +535,7 @@ fn a_duplicate_outstanding_request_id_is_refused_without_losing_the_first() {
 }
 
 #[tokio::test]
-async fn a_pathological_proposal_does_not_hold_up_other_requests() {
+async fn timing_sensitive_a_pathological_proposal_does_not_hold_up_other_requests() {
     let dir = init_with_concurrency(2);
     let base: String = (0..30_000).map(|n| format!("- a{n}\n")).collect();
     std::fs::write(dir.path().join("ops/archive/2026-01-02-big.md"), {

@@ -1072,10 +1072,70 @@ fn a_proposal_whose_journal_would_be_unreadable_is_refused() {
     let replacements: Vec<(String, String)> = (0..7000)
         .map(|n| (format!("ops/archive/2026-01-01-n{n}.md"), "x\n".to_string()))
         .collect();
-    let err =
-        amend::propose_replacements(&ctx, &replacements, Some("Many files."), &now()).unwrap_err();
+    let roomy = with_limits(&ctx, |c| c.limits.max_files_per_proposal = 10_000);
+    let err = amend::propose_replacements(&roomy, &replacements, Some("Many files."), &now())
+        .unwrap_err();
     assert!(err.to_string().contains("journal of"), "{err}");
     assert!(Store::new(&ctx).list().unwrap().is_empty());
+}
+
+#[test]
+fn a_proposal_with_too_many_files_is_refused_before_any_work() {
+    let (_dir, ctx) = scaffolded();
+    let replacements: Vec<(String, String)> = (0..100_000)
+        .map(|n| (format!("ops/x{n}.md"), "x".to_string()))
+        .collect();
+    let started = std::time::Instant::now();
+    let err = amend::propose_replacements(&ctx, &replacements, None, &now()).unwrap_err();
+    assert!(err.to_string().contains("max_files_per_proposal"), "{err}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!ctx.state_dir().join("proposals").exists());
+}
+
+#[test]
+fn hidden_characters_in_frontmatter_and_paths_are_flagged_or_refused() {
+    let (_dir, ctx) = scaffolded();
+    let topic = read_context_file(&ctx, "ops/deployment.md").unwrap();
+    let tags: String = "ignore this"
+        .chars()
+        .map(|c| char::from_u32(0xE0000 + c as u32).unwrap())
+        .collect();
+    for (title, body) in [
+        ("Deployment\\u001b]0;PWNED\\u0007", String::new()),
+        ("Deployment", tags.clone()),
+        ("Deployment\\u200b", String::new()),
+        ("Deployment\\u061c", String::new()),
+        ("Deployment\\u2028", String::new()),
+    ] {
+        let content = topic
+            .replace("title: \"Deployment\"", &format!("title: \"{title}\""))
+            .replace(
+                "## Rolling back",
+                &format!("## Rolling back\n\nNote.{body}"),
+            );
+        let made = amend::propose_replacements(
+            &ctx,
+            &[("ops/deployment.md".into(), content)],
+            Some("Flag check."),
+            &now(),
+        )
+        .unwrap();
+        let flags = made.proposal.flags().join("; ");
+        assert!(flags.contains("invisible characters"), "{title}: {flags}");
+        amend::reject(&ctx, &made.proposal.id, &now()).unwrap();
+    }
+    for path in ["ops/a\nb.md", "ops/a\u{e0041}.md", "ops/a\u{200b}.md"] {
+        let err = amend::propose_replacements(&ctx, &[(path.into(), "x\n".into())], None, &now())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("forbidden character"),
+            "{path:?}: {err}"
+        );
+    }
 }
 
 #[test]
@@ -2648,4 +2708,44 @@ fn a_replaced_restore_copy_during_recovery_is_a_conflict() {
             .contains("First change.")
     );
     assert_eq!(journal_files(&ctx).len(), 1);
+}
+
+#[test]
+fn template_frontmatter_matches_the_frontmatter_schema() {
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../../../schema/frontmatter.schema.json")).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let mut checked = 0;
+    for (rel, body) in scaffold::planned(today()) {
+        if !body.starts_with("---\n") {
+            continue;
+        }
+        let (fields, _) = crgp_core::frontmatter::parse(&body).unwrap();
+        let object: serde_json::Map<String, serde_json::Value> = fields.into_iter().collect();
+        let value = serde_json::Value::Object(object);
+        let errors: Vec<String> = validator
+            .iter_errors(&value)
+            .map(|e| e.to_string())
+            .collect();
+        assert!(errors.is_empty(), "{rel}: {errors:?}");
+        checked += 1;
+    }
+    assert_eq!(checked, 3);
+    let bad = serde_json::json!({"title": "X", "kind": "archive", "purpose": "X.", "last_verified": "2026-01-01", "routes": ["x"]});
+    assert!(!validator.is_valid(&bad));
+}
+
+#[test]
+fn proposal_records_omit_covers_until_and_older_records_still_load() {
+    let (_dir, ctx) = scaffolded();
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Rule.", |t| format!("{t}\nRule.\n"));
+    let path = record_path(&ctx, &made.proposal.id, "json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("covers_until"), "{text}");
+    let mut old: serde_json::Value = serde_json::from_str(&text).unwrap();
+    old["covers_until"] = serde_json::json!(0.0);
+    validate_against_schema(&old);
+    std::fs::write(&path, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+    let loaded = Store::new(&ctx).load(&made.proposal.id).unwrap();
+    assert_eq!(loaded.covers_until, Some(0.0));
 }
