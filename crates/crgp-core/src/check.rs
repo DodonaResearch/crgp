@@ -843,15 +843,15 @@ mod tests {
     }
 
     #[test]
-    fn the_state_folder_is_never_read() {
+    fn state_overlapping_a_scope_is_refused_at_setup() {
         let dir = fixture();
-        let config = Config {
-            state: "ops/.state".into(),
-            ..Config::default()
-        };
-        write(dir.path(), "ops/.state/proposals/x.md", "secret");
-        let report = run_with(dir.path(), config);
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        for state in ["ops/.state", ".", "ops"] {
+            let config = Config {
+                state: state.into(),
+                ..Config::default()
+            };
+            assert!(Context::with_config(dir.path(), config).is_err(), "{state}");
+        }
     }
 
     #[test]

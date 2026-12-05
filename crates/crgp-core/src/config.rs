@@ -119,13 +119,16 @@ impl Context {
         let projects = clean_dir(&config.projects, "projects")?;
         let archive = clean_dir(&config.archive, "archive")?;
         validate_limits(&config.limits)?;
+        if config.state.trim().is_empty() {
+            return Err(Error::Config("state must name a folder".into()));
+        }
         let banned = config
             .text
             .banned_chars
             .iter()
             .map(|s| parse_code_point(s))
             .collect::<Result<Vec<char>>>()?;
-        Ok(Context {
+        let ctx = Context {
             root,
             config,
             index,
@@ -134,7 +137,9 @@ impl Context {
             projects,
             archive,
             banned,
-        })
+        };
+        ctx.validate_state()?;
+        Ok(ctx)
     }
 
     pub fn discover(explicit: Option<&Path>) -> Result<Context> {
@@ -187,6 +192,29 @@ impl Context {
         } else {
             self.root.join(path)
         }
+    }
+
+    fn validate_state(&self) -> Result<()> {
+        let state = lexical_path(&self.state_dir());
+        let root = lexical_path(&self.root);
+        if root.starts_with(&state) {
+            return Err(Error::Config(format!(
+                "state {} is or contains the context root",
+                self.config.state
+            )));
+        }
+        if let Ok(rel) = state.strip_prefix(&root) {
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            for other in self.scope_dirs().into_iter().chain(self.root_files()) {
+                if rel == other || under(&rel, other) || under(other, &rel) {
+                    return Err(Error::Config(format!(
+                        "state {} overlaps the context path {other}",
+                        self.config.state
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn state_rel(&self) -> Option<String> {
@@ -346,6 +374,20 @@ pub fn parse_code_point(value: &str) -> Result<char> {
         })
 }
 
+fn lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -455,6 +497,36 @@ mod tests {
         assert_eq!(ctx.kind_of("README.md"), None);
         assert_eq!(ctx.kind_of("opsx/a.md"), None);
         assert_eq!(ctx.scope_dirs(), vec!["ops"]);
+    }
+
+    #[test]
+    fn rejects_state_overlapping_the_context() {
+        for state in [
+            ".",
+            "",
+            "./",
+            "ops",
+            "ops/.state",
+            "ops/projects/x",
+            "OPERATIONS.md",
+            "/tmp",
+            "/tmp/x",
+            "..",
+            "/",
+        ] {
+            let config = Config {
+                state: state.into(),
+                ..Config::default()
+            };
+            assert!(Context::with_config("/tmp/x", config).is_err(), "{state:?}");
+        }
+        for state in [".crgp", "state", "/var/lib/crgp", "/tmp/xy"] {
+            let config = Config {
+                state: state.into(),
+                ..Config::default()
+            };
+            assert!(Context::with_config("/tmp/x", config).is_ok(), "{state:?}");
+        }
     }
 
     #[test]

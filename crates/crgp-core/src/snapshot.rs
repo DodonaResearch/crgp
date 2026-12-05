@@ -138,6 +138,12 @@ impl Snapshot {
         root: &Dir,
         state: Option<fsx::DirId>,
     ) -> Result<Snapshot> {
+        if state.is_some() && root.id().ok() == state {
+            return Err(Error::Refused(format!(
+                "the state folder {} is the context root",
+                ctx.state_dir().display()
+            )));
+        }
         let mut walker = Walker {
             ctx,
             state,
@@ -321,6 +327,13 @@ mod tests {
         let snap = Snapshot::take_guarded(&ctx, &root, Some(alias)).unwrap();
         assert!(snap.entries.iter().all(|e| !e.rel.starts_with("ops/")));
         assert!(snap.text("OPERATIONS.md").is_some());
+    }
+
+    #[test]
+    fn a_root_matching_the_state_identity_is_refused() {
+        let (_dir, ctx, root) = fixture();
+        let alias = root.id().unwrap();
+        assert!(Snapshot::take_guarded(&ctx, &root, Some(alias)).is_err());
     }
 
     #[test]
