@@ -57,9 +57,38 @@ pub fn code_point(c: char) -> String {
     format!("U+{:04X}", c as u32)
 }
 
+pub fn is_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
 pub fn is_unsafe_control(c: char) -> bool {
-    (c.is_control() && c != '\n' && c != '\t')
-        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    (c.is_control() && c != '\n' && c != '\t') || is_format(c)
+}
+
+pub fn has_hidden(text: &str) -> bool {
+    text.chars().any(is_unsafe_control)
 }
 
 pub fn escape_terminal(text: &str) -> String {
@@ -91,6 +120,16 @@ mod tests {
         assert_eq!(escape_terminal("\u{9b}31m"), "\\u{009b}31m");
         assert_eq!(escape_line("one\ntwo"), "one\\ntwo");
         assert_eq!(escape_terminal("caf\u{e9}"), "caf\u{e9}");
+        assert_eq!(escape_terminal("a\u{200b}b"), "a\\u{200b}b");
+        assert_eq!(escape_terminal("a\u{061c}b"), "a\\u{061c}b");
+        assert_eq!(escape_terminal("a\u{2028}b"), "a\\u{2028}b");
+        assert_eq!(
+            escape_terminal("\u{e0041}\u{e007f}"),
+            "\\u{e0041}\\u{e007f}"
+        );
+        assert_eq!(escape_terminal("\u{feff}x"), "\\u{feff}x");
+        assert!(has_hidden("x\u{2066}y"));
+        assert!(!has_hidden("plain text\n"));
     }
 
     #[test]

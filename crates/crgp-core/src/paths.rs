@@ -8,7 +8,11 @@ pub fn validate_rel(rel: &str) -> Result<String> {
     if trimmed.is_empty() {
         return Err(Error::Path("is empty".into()));
     }
-    if trimmed.contains('\0') || trimmed.contains('\\') {
+    if trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || trimmed.contains('\n')
+        || crate::text::has_hidden(trimmed)
+    {
         return Err(Error::Path(format!(
             "{rel:?} contains a forbidden character"
         )));
@@ -100,6 +104,10 @@ mod tests {
             "C:/x.md",
             "ops\\a.md",
             "a\0b",
+            "ops/a\nb.md",
+            "ops/a\u{1b}[2J.md",
+            "ops/a\u{200b}.md",
+            "ops/\u{202e}dm.a",
         ] {
             assert!(validate_rel(bad).is_err(), "{bad:?}");
         }
