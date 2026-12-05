@@ -156,7 +156,9 @@ A CRGP context is plain Markdown, so `crgp` refuses to replace or restore a file
 carries security metadata it cannot reproduce exactly: an access control list, any
 extended attribute (apart from `security.selinux` labels and the macOS
 `com.apple.provenance` marker, which the system sets itself), or a setuid, setgid or
-sticky bit. On macOS an extended access control list is detected with `acl_get_fd_np`.
+sticky bit. On macOS an extended access control list is detected with `acl_get_fd_np`;
+any failure to inspect it, other than the documented "no ACL" and end-of-list results,
+also refuses.
 It also refuses to create or replace a file in a folder with a default access control
 list, which a new file would inherit (on macOS, any extended ACL on the folder). The same
 checks run again, together with the file's identity, mode, owner and group, immediately
@@ -197,10 +199,23 @@ Every state change records a `decided` timestamp.
 ### Concurrent writers
 
 `crgp` serialises its own decisions with a lock in the state folder, and it detects
-edits by other writers: immediately before it replaces a file it checks that the file
-and the folder holding it are still the ones the proposal was reviewed against, and it
-never replaces a file that another writer has created. It cannot make other editors
-atomic, though. Do not edit the context while an apply runs.
+edits by other writers. Immediately before every change it makes, whether applying,
+rolling back or recovering, it checks that the folder, the file's identity, its content,
+its mode, owner and group and its security metadata are still what it expects, and that
+the staged copy it is about to publish is the one it wrote. It never replaces a file that
+another writer has created. On any mismatch it leaves the file alone, keeps the journal
+and reports a conflict for the steward.
+
+### Security notes
+
+* Concurrent edits by other writers during an apply or a recovery are out of scope:
+  `crgp` detects them and stops, but it does not guarantee atomicity with other writers.
+  Do not edit the context while an apply or a recovery runs.
+* A refusal for unsupported metadata, an access control list or a size limit happens
+  before any backup, staging file or journal is written.
+* The index and the orchestration file must be different files; a configuration that
+  names the same file twice, by path, by case or through a hard link, is refused.
+* The MCP server never applies or rejects anything.
 
 The state folder must sit on a local filesystem. `crgp` locks it with `flock`, which is
 advisory on macOS, and NFS can be configured so that locks are local to each client, so
@@ -233,6 +248,7 @@ max_context_bytes = 67108864
 max_search_results = 200
 max_route_results = 20
 mcp_concurrency = 2
+max_response_bytes = 8388608
 
 [text]
 banned_chars = []
@@ -291,9 +307,11 @@ The server bounds its work. Each request takes one permit from a pool of
 twice `mcp_concurrency` requests that have not yet had their response written: once that
 many are outstanding it stops reading new requests until a response has been written to
 stdout, so a client that reads slowly holds back its own requests and neither requests
-nor responses queue up without limit. The residual is small and fixed: rmcp still
-creates one task per admitted request, and a request that the client cancels is released
-when the cancellation arrives.
+nor responses queue up without limit. A request keeps its place until its handler has
+finished and its response has been written or, if the client cancelled it, discarded; a
+request cancelled while waiting for a work permit stops waiting at once. A response
+larger than `max_response_bytes` (8 MiB by default) is replaced by an error. The residual
+is small and fixed: rmcp still creates one task per admitted request.
 
 There is no tool to apply or reject a proposal. `propose_amendment` writes a proposal and
 never applies it; a steward decides from the command line. That separation is the
