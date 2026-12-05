@@ -19,8 +19,11 @@ use rmcp::model::{
     PaginatedRequestParams, PromptMessage, ReadResourceRequestParams, ReadResourceResponse,
     ReadResourceResult, Resource, ResourceContents, Role, ServerCapabilities, ServerConfig,
 };
+use rmcp::model::{ClientNotification, ClientRequest, ServerResult};
 use rmcp::model::{JsonRpcMessage, RequestId};
-use rmcp::service::{RequestContext, RxJsonRpcMessage, TxJsonRpcMessage};
+use rmcp::service::{
+    NotificationContext, RequestContext, RxJsonRpcMessage, Service, TxJsonRpcMessage,
+};
 use rmcp::transport::Transport;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{
@@ -169,11 +172,26 @@ fn tool_error(message: impl Into<String>) -> Result<CallToolResult, ErrorData> {
 
 #[tool_router]
 impl CrgpServer {
+    #[cfg(test)]
     pub async fn admit(&self) -> Admitted {
         let permit = Arc::clone(&self.gate)
             .acquire_owned()
             .await
             .expect("the request gate is never closed");
+        self.admitted(permit)
+    }
+
+    pub async fn admit_unless_cancelled(
+        &self,
+        cancelled: &tokio_util::sync::CancellationToken,
+    ) -> Option<Admitted> {
+        tokio::select! {
+            permit = Arc::clone(&self.gate).acquire_owned() => permit.ok().map(|p| self.admitted(p)),
+            _ = cancelled.cancelled() => None,
+        }
+    }
+
+    fn admitted(&self, permit: OwnedSemaphorePermit) -> Admitted {
         let now = self.stats.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.stats.peak.fetch_max(now, Ordering::SeqCst);
         Admitted {
@@ -206,7 +224,6 @@ impl CrgpServer {
         &self,
         Parameters(args): Parameters<SearchArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let _admitted = self.admit().await;
         let scopes = Scopes {
             topics: args.topics,
             projects: args.projects,
@@ -226,7 +243,6 @@ impl CrgpServer {
         &self,
         Parameters(args): Parameters<RouteArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let _admitted = self.admit().await;
         match route(&self.ctx, &args.task, args.limit.unwrap_or(3)) {
             Ok(plan) => json_result(&plan),
             Err(e) => tool_error(e.to_string()),
@@ -241,7 +257,6 @@ impl CrgpServer {
         &self,
         Parameters(args): Parameters<ReadFileArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let _admitted = self.admit().await;
         match model::read_context_file(&self.ctx, &args.path) {
             Ok(text) => Ok(CallToolResult::success(vec![ContentBlock::text(text)])),
             Err(e) => tool_error(e.to_string()),
@@ -256,7 +271,6 @@ impl CrgpServer {
         &self,
         Parameters(args): Parameters<CheckArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let _admitted = self.admit().await;
         match check(&self.ctx, crgp_core::check::today()) {
             Ok(report) => {
                 let report = if args.strict { report.strict() } else { report };
@@ -271,7 +285,6 @@ impl CrgpServer {
         description = "Report the context's measures (index size, task load, freshness, amendment flow) against its limits, with a status for each."
     )]
     async fn audit(&self) -> Result<CallToolResult, ErrorData> {
-        let _admitted = self.admit().await;
         match audit::audit(&self.ctx, &jiff::ZonedDateTime::now()) {
             Ok(report) => json_result(&report),
             Err(e) => tool_error(e.to_string()),
@@ -286,7 +299,6 @@ impl CrgpServer {
         &self,
         Parameters(args): Parameters<ProposeArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let _admitted = self.admit().await;
         if args.files.is_empty() {
             return tool_error("give at least one file");
         }
@@ -318,7 +330,6 @@ impl CrgpServer {
         &self,
         Parameters(args): Parameters<ListProposalsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let _admitted = self.admit().await;
         let all = match Store::new(&self.ctx).list() {
             Ok(all) => all,
             Err(e) => return tool_error(e.to_string()),
@@ -464,7 +475,6 @@ impl ServerHandler for CrgpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        let _admitted = self.admit().await;
         let files =
             context_files(&self.ctx).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         Ok(ListResourcesResult::with_all_items(
@@ -477,7 +487,6 @@ impl ServerHandler for CrgpServer {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
-        let _admitted = self.admit().await;
         let rel = request
             .uri
             .strip_prefix(RESOURCE_PREFIX)
@@ -495,19 +504,151 @@ pub fn queue_bound(ctx: &Context) -> usize {
     ctx.config.limits.mcp_concurrency.saturating_mul(2).max(2)
 }
 
+#[derive(Default)]
+struct Slot {
+    permit: Option<OwnedSemaphorePermit>,
+    handler_done: bool,
+    cancelled: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct Tracker {
+    slots: Arc<std::sync::Mutex<std::collections::HashMap<RequestId, Slot>>>,
+}
+
+impl Tracker {
+    fn with<R>(&self, f: impl FnOnce(&mut std::collections::HashMap<RequestId, Slot>) -> R) -> R {
+        f(&mut self.slots.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn admit(&self, id: RequestId, permit: OwnedSemaphorePermit) {
+        self.with(|m| {
+            m.insert(
+                id,
+                Slot {
+                    permit: Some(permit),
+                    ..Slot::default()
+                },
+            )
+        });
+    }
+
+    fn take(&self, id: &RequestId) -> Option<OwnedSemaphorePermit> {
+        self.with(|m| m.remove(id).and_then(|s| s.permit))
+    }
+
+    fn handler_done(&self, id: &RequestId) {
+        self.with(|m| {
+            let release = match m.get_mut(id) {
+                Some(slot) => {
+                    slot.handler_done = true;
+                    slot.cancelled
+                }
+                None => false,
+            };
+            if release {
+                m.remove(id);
+            }
+        });
+    }
+
+    fn cancelled(&self, id: &RequestId) {
+        self.with(|m| {
+            let release = match m.get_mut(id) {
+                Some(slot) => {
+                    slot.cancelled = true;
+                    slot.handler_done
+                }
+                None => false,
+            };
+            if release {
+                m.remove(id);
+            }
+        });
+    }
+}
+
 pub struct Bounded<T> {
     inner: T,
     slots: Arc<Semaphore>,
-    held: Arc<std::sync::Mutex<std::collections::HashMap<RequestId, OwnedSemaphorePermit>>>,
+    tracker: Tracker,
 }
 
 impl<T> Bounded<T> {
-    pub fn new(inner: T, bound: usize) -> Self {
+    pub fn new(inner: T, bound: usize, tracker: Tracker) -> Self {
         Bounded {
             inner,
             slots: Arc::new(Semaphore::new(bound.max(1))),
-            held: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            tracker,
         }
+    }
+}
+
+pub struct Guarded {
+    inner: CrgpServer,
+    tracker: Tracker,
+    max_response_bytes: u64,
+}
+
+impl Guarded {
+    pub fn new(inner: CrgpServer, tracker: Tracker) -> Self {
+        let max_response_bytes = inner.ctx.config.limits.max_response_bytes;
+        Guarded {
+            inner,
+            tracker,
+            max_response_bytes,
+        }
+    }
+}
+
+impl Service<RoleServer> for Guarded {
+    async fn handle_request(
+        &self,
+        request: ClientRequest,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ServerResult, ErrorData> {
+        let id = context.id.clone();
+        let cancelled = context.ct.clone();
+        let outcome = async {
+            let Some(_admitted) = self.inner.admit_unless_cancelled(&cancelled).await else {
+                return Err(ErrorData::internal_error("the request was cancelled", None));
+            };
+            let result = Service::handle_request(&self.inner, request, context).await?;
+            let size = serde_json::to_vec(&result)
+                .map(|v| v.len() as u64)
+                .unwrap_or(u64::MAX);
+            if size > self.max_response_bytes {
+                return Err(ErrorData::internal_error(
+                    format!(
+                        "the response would be {size} bytes, over limits.max_response_bytes ({})",
+                        self.max_response_bytes
+                    ),
+                    None,
+                ));
+            }
+            Ok(result)
+        }
+        .await;
+        self.tracker.handler_done(&id);
+        outcome
+    }
+
+    async fn handle_notification(
+        &self,
+        notification: ClientNotification,
+        context: NotificationContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        Service::handle_notification(&self.inner, notification, context).await
+    }
+
+    fn get_info(&self) -> ServerConfig {
+        Service::get_info(&self.inner)
+    }
+
+    fn supported_protocol_versions(
+        &self,
+    ) -> std::borrow::Cow<'static, [rmcp::model::ProtocolVersion]> {
+        Service::supported_protocol_versions(&self.inner)
     }
 }
 
@@ -538,12 +679,7 @@ where
             JsonRpcMessage::Error(e) => e.id.clone(),
             _ => None,
         };
-        let permit = id.and_then(|id| {
-            self.held
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id)
-        });
+        let permit = id.and_then(|id| self.tracker.take(&id));
         let sending = self.inner.send(item);
         async move {
             let result = sending.await;
@@ -556,15 +692,9 @@ where
         let permit = Arc::clone(&self.slots).acquire_owned().await.ok()?;
         let message = self.inner.receive().await?;
         if let JsonRpcMessage::Request(request) = &message {
-            self.held
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(request.id.clone(), permit);
+            self.tracker.admit(request.id.clone(), permit);
         } else if let Some(id) = cancelled_id(&message) {
-            self.held
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
+            self.tracker.cancelled(&id);
         }
         Some(message)
     }
@@ -579,8 +709,15 @@ where
 pub async fn serve(ctx: Context) -> Result<()> {
     let bound = queue_bound(&ctx);
     let (stdin, stdout) = rmcp::transport::stdio();
-    let transport = Bounded::new(AsyncRwTransport::new_server(stdin, stdout), bound);
-    let service = CrgpServer::new(ctx).serve(transport).await?;
+    let tracker = Tracker::default();
+    let transport = Bounded::new(
+        AsyncRwTransport::new_server(stdin, stdout),
+        bound,
+        tracker.clone(),
+    );
+    let service = Guarded::new(CrgpServer::new(ctx), tracker)
+        .serve(transport)
+        .await?;
     service.waiting().await?;
     Ok(())
 }
@@ -624,6 +761,44 @@ mod tests {
         }
         assert!(server.peak_in_flight() >= 1);
         assert!(server.peak_in_flight() <= 2, "{}", server.peak_in_flight());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_keeps_its_slot_until_the_handler_finishes() {
+        let gate = Arc::new(Semaphore::new(1));
+        let tracker = Tracker::default();
+        let id = RequestId::Number(7);
+        tracker.admit(id.clone(), Arc::clone(&gate).acquire_owned().await.unwrap());
+        tracker.cancelled(&id);
+        assert_eq!(gate.available_permits(), 0);
+        tracker.handler_done(&id);
+        assert_eq!(gate.available_permits(), 1);
+
+        let other = RequestId::Number(8);
+        tracker.admit(
+            other.clone(),
+            Arc::clone(&gate).acquire_owned().await.unwrap(),
+        );
+        tracker.handler_done(&other);
+        assert_eq!(gate.available_permits(), 0);
+        drop(tracker.take(&other));
+        assert_eq!(gate.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_permit_stops_when_the_request_is_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path(), 1);
+        let _held = server.admit().await;
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            server.admit_unless_cancelled(&token),
+        )
+        .await
+        .expect("a cancelled wait returns promptly");
+        assert!(waited.is_none());
     }
 
     #[tokio::test]
