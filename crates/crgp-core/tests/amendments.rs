@@ -1361,7 +1361,7 @@ fn recovery_syncs_an_applied_record_before_clearing_the_journal() {
     assert_eq!(journal_files(&ctx).len(), 1);
     assert!(!Store::new(&ctx).archive_dir().join(&id).exists());
     let done = amend::recover(&ctx, &now()).unwrap();
-    assert_eq!(done.finished, vec![id.clone()]);
+    assert_eq!(done.finished_ids(), vec![id.clone()]);
     assert!(journal_files(&ctx).is_empty());
     assert!(
         Store::new(&ctx)
@@ -1694,7 +1694,7 @@ fn a_rejection_whose_archive_fails_is_finished_later() {
     assert!(journal.contains("\"rejected\""), "{journal}");
     assert!(!Store::new(&ctx).archive_dir().join(&id).exists());
     let done = amend::recover(&ctx, &now()).unwrap();
-    assert_eq!(done.finished, vec![id.clone()]);
+    assert_eq!(done.finished_ids(), vec![id.clone()]);
     assert!(journal_files(&ctx).is_empty());
     assert!(
         Store::new(&ctx)
@@ -1722,4 +1722,37 @@ fn a_rejection_whose_archive_fails_is_finished_later() {
         Store::new(&ctx).load(&other.proposal.id).unwrap().status,
         Status::Rejected
     );
+}
+
+#[test]
+fn recovery_never_reads_an_oversized_live_file_whole() {
+    let (_dir, ctx) = scaffolded();
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Rule.", |t| format!("{t}\nRule.\n"));
+    let small = with_limits(&ctx, |c| c.limits.max_file_bytes = 4096);
+    let original = std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap();
+    let huge = "x".repeat(10_000);
+    std::fs::write(ctx.root.join("ORCHESTRATE.md"), &huge).unwrap();
+    write_manual_journal(
+        &ctx,
+        &made.proposal.id,
+        vec![change(
+            "ORCHESTRATE.md",
+            Some(&original),
+            Some(&format!("{original}\nRule.\n")),
+        )],
+        None,
+    );
+    let done = amend::recover(&small, &now()).unwrap();
+    assert!(done.restored.is_empty());
+    assert_eq!(done.unresolved.len(), 1);
+    assert!(
+        done.unresolved[0].1[0].contains("larger than"),
+        "{:?}",
+        done.unresolved
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        huge
+    );
+    assert_eq!(journal_files(&ctx).len(), 1);
 }

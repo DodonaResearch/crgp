@@ -220,3 +220,46 @@ fn root_is_discovered_from_the_environment_and_parents() {
         .unwrap();
     assert_eq!(stdout(&out), "ops/deployment.md\n");
 }
+
+#[test]
+fn recover_reports_the_decision_it_finished() {
+    let dir = init();
+    let work = tempfile::tempdir().unwrap();
+    copy_tree(dir.path(), work.path());
+    let path = work.path().join("ORCHESTRATE.md");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}\nRule.\n")).unwrap();
+    let out = crgp(
+        dir.path(),
+        &["propose", "--from", work.path().to_str().unwrap(), "--json"],
+    );
+    let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = record["id"].as_str().unwrap().to_string();
+    let identity: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join(".crgp/context.json")).unwrap(),
+    )
+    .unwrap();
+    let journal = serde_json::json!({
+        "proposal": id,
+        "context": identity["id"],
+        "root_dev": identity["root_dev"],
+        "root_ino": identity["root_ino"],
+        "phase": "rejected",
+        "backup": null,
+        "changes": [],
+    });
+    std::fs::create_dir_all(dir.path().join(".crgp/journal")).unwrap();
+    std::fs::write(
+        dir.path().join(format!(".crgp/journal/{id}.json")),
+        journal.to_string(),
+    )
+    .unwrap();
+    let out = crgp(dir.path(), &["review", "recover"]);
+    assert!(out.status.success(), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains(&format!("Finished recording {id} as rejected.")),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stdout(&crgp(dir.path(), &["review", "list"])).contains("rejected"));
+}
