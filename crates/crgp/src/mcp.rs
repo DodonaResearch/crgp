@@ -19,7 +19,10 @@ use rmcp::model::{
     PaginatedRequestParams, PromptMessage, ReadResourceRequestParams, ReadResourceResponse,
     ReadResourceResult, Resource, ResourceContents, Role, ServerCapabilities, ServerConfig,
 };
-use rmcp::service::RequestContext;
+use rmcp::model::{JsonRpcMessage, RequestId};
+use rmcp::service::{RequestContext, RxJsonRpcMessage, TxJsonRpcMessage};
+use rmcp::transport::Transport;
+use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt, prompt, prompt_handler, prompt_router, tool,
     tool_handler, tool_router,
@@ -269,7 +272,6 @@ impl CrgpServer {
     )]
     async fn audit(&self) -> Result<CallToolResult, ErrorData> {
         let _admitted = self.admit().await;
-        let _admitted = self.admit().await;
         match audit::audit(&self.ctx, &jiff::ZonedDateTime::now()) {
             Ok(report) => json_result(&report),
             Err(e) => tool_error(e.to_string()),
@@ -489,8 +491,96 @@ impl ServerHandler for CrgpServer {
     }
 }
 
+pub fn queue_bound(ctx: &Context) -> usize {
+    ctx.config.limits.mcp_concurrency.saturating_mul(2).max(2)
+}
+
+pub struct Bounded<T> {
+    inner: T,
+    slots: Arc<Semaphore>,
+    held: Arc<std::sync::Mutex<std::collections::HashMap<RequestId, OwnedSemaphorePermit>>>,
+}
+
+impl<T> Bounded<T> {
+    pub fn new(inner: T, bound: usize) -> Self {
+        Bounded {
+            inner,
+            slots: Arc::new(Semaphore::new(bound.max(1))),
+            held: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+}
+
+fn cancelled_id(message: &RxJsonRpcMessage<RoleServer>) -> Option<RequestId> {
+    let JsonRpcMessage::Notification(notification) = message else {
+        return None;
+    };
+    let value = serde_json::to_value(notification).ok()?;
+    if value.get("method")?.as_str()? != "notifications/cancelled" {
+        return None;
+    }
+    serde_json::from_value(value.get("params")?.get("requestId")?.clone()).ok()
+}
+
+impl<T> Transport<RoleServer> for Bounded<T>
+where
+    T: Transport<RoleServer>,
+{
+    type Error = T::Error;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleServer>,
+    ) -> impl std::future::Future<Output = std::result::Result<(), Self::Error>> + Send + 'static
+    {
+        let id = match &item {
+            JsonRpcMessage::Response(r) => Some(r.id.clone()),
+            JsonRpcMessage::Error(e) => e.id.clone(),
+            _ => None,
+        };
+        let permit = id.and_then(|id| {
+            self.held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id)
+        });
+        let sending = self.inner.send(item);
+        async move {
+            let result = sending.await;
+            drop(permit);
+            result
+        }
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+        let permit = Arc::clone(&self.slots).acquire_owned().await.ok()?;
+        let message = self.inner.receive().await?;
+        if let JsonRpcMessage::Request(request) = &message {
+            self.held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(request.id.clone(), permit);
+        } else if let Some(id) = cancelled_id(&message) {
+            self.held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+        }
+        Some(message)
+    }
+
+    fn close(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::result::Result<(), Self::Error>> + Send {
+        self.inner.close()
+    }
+}
+
 pub async fn serve(ctx: Context) -> Result<()> {
-    let service = CrgpServer::new(ctx).serve(rmcp::transport::stdio()).await?;
+    let bound = queue_bound(&ctx);
+    let (stdin, stdout) = rmcp::transport::stdio();
+    let transport = Bounded::new(AsyncRwTransport::new_server(stdin, stdout), bound);
+    let service = CrgpServer::new(ctx).serve(transport).await?;
     service.waiting().await?;
     Ok(())
 }
