@@ -148,6 +148,39 @@ fn propose_review_and_apply() {
 }
 
 #[test]
+fn review_output_escapes_terminal_controls() {
+    let dir = init();
+    let work = tempfile::tempdir().unwrap();
+    copy_tree(dir.path(), work.path());
+    let path = work.path().join("ORCHESTRATE.md");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}\nHidden \u{1b}[2J text.\n")).unwrap();
+    let out = crgp(
+        dir.path(),
+        &[
+            "propose",
+            "--from",
+            work.path().to_str().unwrap(),
+            "--summary",
+            "Looks fine\u{1b}]0;title\u{7}",
+            "--json",
+        ],
+    );
+    let record: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = record["id"].as_str().unwrap();
+    assert!(record["summary"].as_str().unwrap().contains('\u{1b}'));
+    for args in [vec!["review", "list"], vec!["review", "show", id]] {
+        let out = crgp(dir.path(), &args);
+        assert!(!out.stdout.contains(&0x1b), "{args:?}");
+        assert!(!out.stdout.contains(&0x07), "{args:?}");
+        assert!(stdout(&out).contains("\\u{001b}"), "{args:?}");
+    }
+    let out = crgp(dir.path(), &["review", "sweep"]);
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("No stalled proposals"));
+}
+
+#[test]
 fn apply_refused_on_failing_result() {
     let dir = init();
     let work = tempfile::tempdir().unwrap();

@@ -31,6 +31,11 @@ fn text_of(result: &rmcp::model::CallToolResult) -> String {
 async fn serve_exposes_read_and_propose_but_never_apply() {
     let dir = init();
     let root = dir.path().to_path_buf();
+    let outside = tempfile::tempdir().unwrap();
+    let leak = "---\ntitle: \"Leaked secret topic\"\nkind: \"topic\"\npurpose: \"Leaked.\"\nroutes: [\"leaked\"]\nlast_verified: \"2026-12-01\"\n---\n\n# Leaked\n";
+    std::fs::write(outside.path().join("leak.md"), leak).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("leak.md"), root.join("ops/leak.md")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("ops/linked")).unwrap();
     let transport = TokioChildProcess::new(
         tokio::process::Command::new(env!("CARGO_BIN_EXE_crgp")).configure(|cmd| {
             cmd.arg("--root")
@@ -101,6 +106,51 @@ async fn serve_exposes_read_and_propose_but_never_apply() {
         .unwrap();
     assert!(text_of(&ok).contains("# Deployment"));
 
+    for (tool, arguments) in [
+        ("search", json!({"text": "leaked"})),
+        (
+            "search",
+            json!({"text": "leaked", "archive": true, "projects": true, "topics": true}),
+        ),
+        ("route", json!({"task": "leaked secret topic"})),
+    ] {
+        let out = client
+            .call_tool(CallToolRequestParams::new(tool).with_arguments(args(arguments)))
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_str(&text_of(&out)).unwrap();
+        let paths: Vec<String> = match tool {
+            "route" => body["matches"].as_array().unwrap().clone(),
+            _ => body.as_array().unwrap().clone(),
+        }
+        .iter()
+        .map(|m| m["path"].as_str().unwrap().to_string())
+        .collect();
+        assert!(
+            paths
+                .iter()
+                .all(|p| !p.contains("leak") && !p.contains("linked")),
+            "{tool}: {body}"
+        );
+        assert!(!body.to_string().contains("Leaked"), "{tool}: {body}");
+    }
+    for path in ["ops/leak.md", "ops/linked/leak.md"] {
+        let out = client
+            .call_tool(
+                CallToolRequestParams::new("read_file").with_arguments(args(json!({"path": path}))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.is_error, Some(true), "{path}");
+        assert!(!text_of(&out).contains("Leaked"));
+    }
+    let checked = client
+        .call_tool(CallToolRequestParams::new("check").with_arguments(args(json!({}))))
+        .await
+        .unwrap();
+    assert!(text_of(&checked).contains("ops/leak.md: is a symbolic link"));
+    assert!(!text_of(&checked).contains("Leaked secret topic"));
+
     let original = std::fs::read_to_string(root.join("ops/deployment.md")).unwrap();
     let changed = original.replace(
         "## Releasing",
@@ -123,7 +173,10 @@ async fn serve_exposes_read_and_propose_but_never_apply() {
         std::fs::read_to_string(root.join("ops/deployment.md")).unwrap(),
         original
     );
-    assert!(root.join(format!(".crgp/proposals/{id}.patch")).is_file());
+    assert!(
+        root.join(format!(".crgp/proposals/{id}/{id}.patch"))
+            .is_file()
+    );
 
     let listed = client
         .call_tool(CallToolRequestParams::new("list_proposals").with_arguments(args(json!({}))))
@@ -152,6 +205,16 @@ async fn serve_exposes_read_and_propose_but_never_apply() {
     assert_eq!(topic.title.as_deref(), Some("Deployment"));
     assert_eq!(topic.meta.as_ref().unwrap().0["kind"], json!("topic"));
     assert!(resources.iter().any(|r| r.uri.ends_with("OPERATIONS.md")));
+    assert!(
+        resources
+            .iter()
+            .all(|r| !r.uri.contains("leak") && !r.uri.contains("linked")),
+        "{resources:?}"
+    );
+    let leaked = client
+        .read_resource(ReadResourceRequestParams::new("crgp://context/ops/leak.md"))
+        .await;
+    assert!(leaked.is_err());
     assert!(resources.iter().any(|r| r.uri.ends_with("ORCHESTRATE.md")));
     let read = client
         .read_resource(ReadResourceRequestParams::new(topic.uri.clone()))

@@ -1,15 +1,19 @@
-use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use crgp_core::amend::{self, Status, Store};
 use crgp_core::check::check;
-use crgp_core::paths::{resolve_existing, writable_target};
-use crgp_core::{Context, Error, scaffold};
+use crgp_core::model::read_context_file;
+use crgp_core::{Config, Context, Error, scaffold};
 use jiff::ZonedDateTime;
 use jiff::civil::Date;
 
 fn today() -> Date {
     ZonedDateTime::now().date()
+}
+
+fn now() -> ZonedDateTime {
+    ZonedDateTime::now()
 }
 
 fn scaffolded() -> (tempfile::TempDir, Context) {
@@ -19,15 +23,33 @@ fn scaffolded() -> (tempfile::TempDir, Context) {
     (dir, ctx)
 }
 
-fn working_copy(ctx: &Context) -> (tempfile::TempDir, BTreeMap<String, String>) {
-    let dir = tempfile::tempdir().unwrap();
-    let files = amend::scope_files(ctx, &ctx.root).unwrap();
-    for (rel, text) in &files {
-        let path = dir.path().join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
+fn with_limits(ctx: &Context, f: impl FnOnce(&mut Config)) -> Context {
+    let mut config = ctx.config.clone();
+    f(&mut config);
+    Context::with_config(&ctx.root, config).unwrap()
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == ".crgp" {
+            continue;
+        }
+        let dest = to.join(&name);
+        if path.is_dir() {
+            std::fs::create_dir_all(&dest).unwrap();
+            copy_tree(&path, &dest);
+        } else {
+            std::fs::copy(&path, &dest).unwrap();
+        }
     }
-    (dir, files)
+}
+
+fn working_copy(ctx: &Context) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    copy_tree(&ctx.root, dir.path());
+    dir
 }
 
 fn edit(dir: &Path, rel: &str, f: impl FnOnce(String) -> String) {
@@ -35,6 +57,28 @@ fn edit(dir: &Path, rel: &str, f: impl FnOnce(String) -> String) {
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, f(text)).unwrap();
+}
+
+fn propose_edit(
+    ctx: &Context,
+    rel: &str,
+    summary: &str,
+    f: impl FnOnce(String) -> String,
+) -> amend::Proposed {
+    let current = read_context_file(ctx, rel).unwrap_or_default();
+    amend::propose_replacements(ctx, &[(rel.to_string(), f(current))], Some(summary), &now())
+        .unwrap()
+}
+
+fn add_after(marker: &'static str, line: &'static str) -> impl FnOnce(String) -> String {
+    move |t| t.replace(marker, &format!("{marker}\n\n{line}"))
+}
+
+fn record_path(ctx: &Context, id: &str, ext: &str) -> std::path::PathBuf {
+    ctx.state_dir()
+        .join("proposals")
+        .join(id)
+        .join(format!("{id}.{ext}"))
 }
 
 fn validate_against_schema(record: &serde_json::Value) {
@@ -67,59 +111,52 @@ fn init_refuses_to_overwrite_without_force() {
 
 #[test]
 fn templates_pass_a_strict_house_style() {
-    let dir = tempfile::tempdir().unwrap();
-    scaffold::init(dir.path(), false, today()).unwrap();
-    let mut config = crgp_core::Config::load(dir.path()).unwrap();
-    config.text.banned_chars = ["U+2012", "U+2013", "U+2014", "U+2015"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    let ctx = Context::with_config(dir.path(), config).unwrap();
-    let report = check(&ctx, today()).unwrap().strict();
+    let (dir, ctx) = scaffolded();
+    let strict = with_limits(&ctx, |c| {
+        c.text.banned_chars = ["U+2012", "U+2013", "U+2014", "U+2015"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+    });
+    let report = check(&strict, today()).unwrap().strict();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     for (rel, body) in scaffold::planned(today()) {
         assert!(!body.contains("<!--"), "{rel} holds an HTML comment");
     }
+    drop(dir);
 }
 
 #[test]
-fn propose_then_apply() {
+fn propose_from_a_working_copy_then_apply() {
     let (_dir, ctx) = scaffolded();
-    let (work, _) = working_copy(&ctx);
-    edit(work.path(), "ops/deployment.md", |t| {
-        t.replace(
+    let work = working_copy(&ctx);
+    edit(
+        work.path(),
+        "ops/deployment.md",
+        add_after(
             "## Rolling back",
-            "## Rolling back\n\nRun the previous release's pipeline again.",
-        )
-    });
-    let now = ZonedDateTime::now();
-    let desired = amend::scope_files(&ctx, work.path()).unwrap();
-    let made = amend::propose(&ctx, &desired, Some("Record the rollback step."), &now).unwrap();
+            "Run the previous release's pipeline again.",
+        ),
+    );
+    let made =
+        amend::propose_from_dir(&ctx, work.path(), Some("Record the rollback step."), &now())
+            .unwrap();
     let p = &made.proposal;
     assert_eq!(p.status, Status::Proposed);
     assert_eq!(p.files, vec!["ops/deployment.md".to_string()]);
-    assert_eq!(p.added_lines, 2);
-    assert_eq!(p.removed_lines, 0);
+    assert_eq!((p.added_lines, p.removed_lines), (2, 0));
     assert!(made.check.ok());
     assert!(p.flags().is_empty(), "{:?}", p.flags());
-
-    let store = Store::new(&ctx);
-    let dir = store.proposals_dir();
-    for name in [
-        format!("{}.json", p.id),
-        format!("{}.patch", p.id),
-        format!("{}.md", p.id),
-    ] {
-        assert!(dir.join(&name).is_file(), "{name}");
+    for ext in ["json", "patch", "md", "bases.json"] {
+        assert!(record_path(&ctx, &p.id, ext).is_file(), "{ext}");
     }
     let record: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{}.json", p.id))).unwrap())
+        serde_json::from_str(&std::fs::read_to_string(record_path(&ctx, &p.id, "json")).unwrap())
             .unwrap();
     validate_against_schema(&record);
 
     let before = std::fs::read_to_string(ctx.root.join("ops/deployment.md")).unwrap();
-    assert!(!before.contains("previous release's pipeline"));
-    let applied = amend::apply(&ctx, &p.id, &now).unwrap();
+    let applied = amend::apply(&ctx, &p.id, &now()).unwrap();
     let after = std::fs::read_to_string(ctx.root.join("ops/deployment.md")).unwrap();
     assert!(after.contains("Run the previous release's pipeline again."));
     let backup = applied.backup.unwrap();
@@ -127,67 +164,88 @@ fn propose_then_apply() {
         std::fs::read_to_string(backup.join("ops/deployment.md")).unwrap(),
         before
     );
+    let store = Store::new(&ctx);
     let stored = store.load(&p.id).unwrap();
     assert_eq!(stored.status, Status::Applied);
     assert!(stored.decided.is_some());
-    assert!(store.archive_dir().join(format!("{}.json", p.id)).is_file());
+    assert!(
+        store
+            .archive_dir()
+            .join(&p.id)
+            .join(format!("{}.json", p.id))
+            .is_file()
+    );
     validate_against_schema(&serde_json::to_value(&stored).unwrap());
-
-    let again = amend::apply(&ctx, &p.id, &now).unwrap_err();
-    assert!(matches!(again, Error::Refused(_)));
+    assert!(matches!(
+        amend::apply(&ctx, &p.id, &now()),
+        Err(Error::Refused(_))
+    ));
     assert!(check(&ctx, today()).unwrap().ok());
+    let leftovers: Vec<String> = std::fs::read_dir(ctx.root.join("ops"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".crgp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
 #[test]
-fn new_files_and_deletions_round_trip() {
+fn new_files_round_trip() {
     let (_dir, ctx) = scaffolded();
-    let (work, _) = working_copy(&ctx);
-    edit(work.path(), "ops/dns.md", |_| {
-        std::fs::read_to_string(ctx.root.join("ops/deployment.md"))
-            .unwrap()
-            .replace("Deployment", "DNS")
-    });
+    let work = working_copy(&ctx);
+    let topic = std::fs::read_to_string(ctx.root.join("ops/deployment.md"))
+        .unwrap()
+        .replace("Deployment", "DNS");
+    edit(work.path(), "ops/dns.md", |_| topic);
     edit(work.path(), "OPERATIONS.md", |t| {
         t.replace(
             "| One project in depth |",
-            "| Domains and DNS | [ops/dns.md](ops/dns.md) |\n| One project in depth |",
+            "| Domains and DNS | ops/dns.md |\n| One project in depth |",
         )
     });
-    let now = ZonedDateTime::now();
-    let desired = amend::scope_files(&ctx, work.path()).unwrap();
-    let made = amend::propose(&ctx, &desired, None, &now).unwrap();
+    let made = amend::propose_from_dir(&ctx, work.path(), None, &now()).unwrap();
     assert!(made.check.ok(), "{:?}", made.check.errors);
     assert!(
         made.proposal
             .summary
             .starts_with("Update OPERATIONS.md; add ops/dns.md")
     );
-    amend::apply(&ctx, &made.proposal.id, &now).unwrap();
+    amend::apply(&ctx, &made.proposal.id, &now()).unwrap();
     assert!(ctx.root.join("ops/dns.md").is_file());
     assert!(check(&ctx, today()).unwrap().ok());
 }
 
 #[test]
+fn replacements_touch_only_the_requested_paths() {
+    let (_dir, ctx) = scaffolded();
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Add a rule.", |t| {
+        format!("{t}\nOne more rule.\n")
+    });
+    assert_eq!(made.proposal.files, vec!["ORCHESTRATE.md".to_string()]);
+    let patch = std::fs::read_to_string(record_path(&ctx, &made.proposal.id, "patch")).unwrap();
+    assert!(!patch.contains("deployment.md"));
+}
+
+#[test]
 fn apply_is_refused_when_the_result_fails_check() {
     let (_dir, ctx) = scaffolded();
-    let (work, _) = working_copy(&ctx);
-    edit(work.path(), "ops/orphan.md", |_| {
-        std::fs::read_to_string(ctx.root.join("ops/deployment.md")).unwrap()
-    });
-    let now = ZonedDateTime::now();
-    let desired = amend::scope_files(&ctx, work.path()).unwrap();
-    let made = amend::propose(&ctx, &desired, Some("Add an unrouted topic."), &now).unwrap();
+    let topic = read_context_file(&ctx, "ops/deployment.md").unwrap();
+    let made = amend::propose_replacements(
+        &ctx,
+        &[("ops/orphan.md".to_string(), topic)],
+        Some("Add an unrouted topic."),
+        &now(),
+    )
+    .unwrap();
     assert!(!made.check.ok());
     assert!(
         made.proposal
             .flags()
             .iter()
-            .any(|f| f.contains("fails check")),
-        "{:?}",
-        made.proposal.flags()
+            .any(|f| f.contains("fails check"))
     );
-    let err = amend::apply(&ctx, &made.proposal.id, &now).unwrap_err();
-    match err {
+    match amend::apply(&ctx, &made.proposal.id, &now()).unwrap_err() {
         Error::Refused(msg) => assert!(msg.contains("no routing row"), "{msg}"),
         other => panic!("unexpected {other}"),
     }
@@ -200,95 +258,362 @@ fn apply_is_refused_when_the_result_fails_check() {
 }
 
 #[test]
-fn apply_is_refused_when_the_patch_no_longer_applies() {
+fn apply_is_bound_to_the_reviewed_base() {
     let (_dir, ctx) = scaffolded();
-    let (work, _) = working_copy(&ctx);
-    edit(work.path(), "ops/deployment.md", |t| {
-        t.replace("## Releasing", "## Releasing\n\nTag from main.")
-    });
-    let now = ZonedDateTime::now();
-    let desired = amend::scope_files(&ctx, work.path()).unwrap();
-    let made = amend::propose(&ctx, &desired, Some("Tagging rule."), &now).unwrap();
+    let made = propose_edit(
+        &ctx,
+        "ops/deployment.md",
+        "Tagging rule.",
+        add_after("## Releasing", "Tag from main."),
+    );
     edit(&ctx.root, "ops/deployment.md", |t| {
-        t.replace("## Releasing", "## Shipping")
+        format!("{t}\nAn unrelated line far from the hunk.\n")
     });
-    let err = amend::apply(&ctx, &made.proposal.id, &now).unwrap_err();
+    let err = amend::apply(&ctx, &made.proposal.id, &now()).unwrap_err();
     assert!(
-        matches!(err, Error::Refused(ref m) if m.contains("no longer applies")),
+        matches!(err, Error::Refused(ref m) if m.contains("has changed since")),
         "{err}"
     );
 }
 
 #[test]
-fn stalled_proposals_that_no_longer_apply_are_superseded() {
+fn a_failure_on_the_second_file_restores_the_first() {
+    let (_dir, ctx) = scaffolded();
+    let work = working_copy(&ctx);
+    edit(work.path(), "ORCHESTRATE.md", |t| {
+        format!("{t}\nFirst change.\n")
+    });
+    edit(
+        work.path(),
+        "ops/deployment.md",
+        add_after("## Releasing", "Second change."),
+    );
+    let made = amend::propose_from_dir(&ctx, work.path(), Some("Two files."), &now()).unwrap();
+    assert_eq!(made.proposal.files.len(), 2);
+    let orchestrate = std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap();
+    let deployment = std::fs::read_to_string(ctx.root.join("ops/deployment.md")).unwrap();
+    let err = amend::apply_with_hook(&ctx, &made.proposal.id, &now(), &mut |i, _| {
+        if i == 1 {
+            Err(std::io::Error::other("simulated disk failure"))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Refused(ref m) if m.contains("rolled back")),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        orchestrate
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ops/deployment.md")).unwrap(),
+        deployment
+    );
+    assert_eq!(
+        Store::new(&ctx).load(&made.proposal.id).unwrap().status,
+        Status::Proposed
+    );
+    let staged: Vec<String> = std::fs::read_dir(ctx.root.join("ops"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".crgp"))
+        .collect();
+    assert!(staged.is_empty(), "{staged:?}");
+    amend::apply(&ctx, &made.proposal.id, &now()).unwrap();
+}
+
+#[test]
+fn concurrent_apply_and_reject_resolve_to_one_outcome() {
+    for _ in 0..5 {
+        let (_dir, ctx) = scaffolded();
+        let made = propose_edit(
+            &ctx,
+            "ops/deployment.md",
+            "Race.",
+            add_after("## Releasing", "Raced line."),
+        );
+        let ctx = Arc::new(ctx);
+        let id = made.proposal.id.clone();
+        let a = {
+            let ctx = Arc::clone(&ctx);
+            let id = id.clone();
+            std::thread::spawn(move || amend::apply(&ctx, &id, &now()).is_ok())
+        };
+        let r = {
+            let ctx = Arc::clone(&ctx);
+            let id = id.clone();
+            std::thread::spawn(move || amend::reject(&ctx, &id, &now()).is_ok())
+        };
+        let (applied, rejected) = (a.join().unwrap(), r.join().unwrap());
+        assert!(applied ^ rejected, "applied {applied}, rejected {rejected}");
+        let status = Store::new(&ctx).load(&id).unwrap().status;
+        let changed = std::fs::read_to_string(ctx.root.join("ops/deployment.md"))
+            .unwrap()
+            .contains("Raced line.");
+        if applied {
+            assert_eq!(status, Status::Applied);
+            assert!(changed);
+        } else {
+            assert_eq!(status, Status::Rejected);
+            assert!(!changed);
+        }
+    }
+}
+
+#[test]
+fn concurrent_proposals_get_distinct_complete_records() {
+    let (_dir, ctx) = scaffolded();
+    let ctx = Arc::new(ctx);
+    let handles: Vec<_> = (0..8)
+        .map(|n| {
+            let ctx = Arc::clone(&ctx);
+            std::thread::spawn(move || {
+                let rel = format!("ops/archive/2026-01-0{}-note.md", n + 1);
+                let body = format!(
+                    "---\ntitle: \"Note {n}\"\nkind: \"archive\"\npurpose: \"Note {n}.\"\nlast_verified: \"2026-01-01\"\n---\n\nNote {n}.\n"
+                );
+                amend::propose_replacements(&ctx, &[(rel, body)], Some(&format!("Note {n}.")), &now())
+                    .unwrap()
+                    .proposal
+            })
+        })
+        .collect();
+    let proposals: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let mut ids: Vec<&str> = proposals.iter().map(|p| p.id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 8);
+    for p in &proposals {
+        let stored = Store::new(&ctx).load(&p.id).unwrap();
+        assert_eq!(&stored, p);
+        let patch = std::fs::read_to_string(record_path(&ctx, &p.id, "patch")).unwrap();
+        assert!(patch.contains(&format!("+++ b/{}", p.files[0])), "{patch}");
+        assert!(patch.contains(&p.summary.replace('.', "")));
+    }
+    let names: Vec<String> = std::fs::read_dir(ctx.state_dir().join("proposals"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.iter().all(|n| !n.starts_with(".stage")), "{names:?}");
+}
+
+#[test]
+fn a_symlinked_state_folder_is_refused() {
+    let (dir, ctx) = scaffolded();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join(".crgp")).unwrap();
+    let err = amend::propose_replacements(
+        &ctx,
+        &[("ORCHESTRATE.md".into(), "# Changed\n".into())],
+        Some("x"),
+        &now(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("symbolic link"), "{err}");
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+
+    std::fs::remove_file(dir.path().join(".crgp")).unwrap();
+    std::fs::create_dir(dir.path().join(".crgp")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join(".crgp/proposals")).unwrap();
+    let err = amend::propose_replacements(
+        &ctx,
+        &[("ORCHESTRATE.md".into(), "# Changed\n".into())],
+        Some("x"),
+        &now(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("symbolic link"), "{err}");
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn apply_never_writes_through_planted_symlinks() {
+    let (dir, ctx) = scaffolded();
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim.md");
+    std::fs::write(&victim, "untouched").unwrap();
+    let made = propose_edit(
+        &ctx,
+        "ops/deployment.md",
+        "Line.",
+        add_after("## Releasing", "Safe line."),
+    );
+    let planted = ["deployment.crgp-tmp", "deployment.md.tmp", ".crgp-stage-0"];
+    for name in planted {
+        std::os::unix::fs::symlink(&victim, dir.path().join("ops").join(name)).unwrap();
+    }
+    assert!(amend::apply(&ctx, &made.proposal.id, &now()).is_err());
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+    for name in planted {
+        std::fs::remove_file(dir.path().join("ops").join(name)).unwrap();
+    }
+    amend::apply(&ctx, &made.proposal.id, &now()).unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+    assert!(
+        std::fs::read_to_string(dir.path().join("ops/deployment.md"))
+            .unwrap()
+            .contains("Safe line.")
+    );
+
+    let readme = read_context_file(&ctx, "ops/projects/README.md").unwrap();
+    let made = amend::propose_replacements(
+        &ctx,
+        &[(
+            "ops/projects/README.md".into(),
+            format!("{readme}\nMore.\n"),
+        )],
+        Some("More."),
+        &now(),
+    )
+    .unwrap();
+    let projects = dir.path().join("ops/projects");
+    std::fs::rename(&projects, outside.path().join("projects")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("projects"), &projects).unwrap();
+    let before = std::fs::read_to_string(outside.path().join("projects/README.md")).unwrap();
+    assert!(amend::apply(&ctx, &made.proposal.id, &now()).is_err());
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("projects/README.md")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn case_variants_of_existing_files_are_refused() {
+    let (_dir, ctx) = scaffolded();
+    let topic = read_context_file(&ctx, "ops/deployment.md").unwrap();
+    let err = amend::propose_replacements(
+        &ctx,
+        &[("ops/Deployment.md".into(), topic)],
+        Some("Case."),
+        &now(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("differs only in case"), "{err}");
+}
+
+#[test]
+fn size_and_queue_limits_are_enforced() {
+    let (_dir, ctx) = scaffolded();
+    let small = with_limits(&ctx, |c| {
+        c.limits.max_file_bytes = 4096;
+    });
+    let err = amend::propose_replacements(
+        &small,
+        &[("ORCHESTRATE.md".into(), "x".repeat(5000))],
+        None,
+        &now(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("byte file limit"), "{err}");
+    let aggregate = with_limits(&ctx, |c| {
+        c.limits.max_amendment_bytes = 150;
+    });
+    let err = amend::propose_replacements(
+        &aggregate,
+        &[
+            ("ORCHESTRATE.md".into(), "x".repeat(100)),
+            ("OPERATIONS.md".into(), "y".repeat(100)),
+        ],
+        None,
+        &now(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("byte limit"), "{err}");
+    let one = with_limits(&ctx, |c| {
+        c.limits.max_waiting_proposals = 1;
+    });
+    propose_edit(&one, "ORCHESTRATE.md", "First.", |t| format!("{t}\nA.\n"));
+    let err = amend::propose_replacements(
+        &one,
+        &[("OPERATIONS.md".into(), "# Index\n".into())],
+        None,
+        &now(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("already waiting"), "{err}");
+}
+
+fn backdate(ctx: &Context, id: &str, days: i64) {
+    let store = Store::new(ctx);
+    let mut p = store.load(id).unwrap();
+    let old = now()
+        .checked_sub(jiff::SignedDuration::from_hours(24 * days))
+        .unwrap();
+    p.date = amend::timestamp(&old);
+    store.save(&p).unwrap();
+}
+
+#[test]
+fn stalled_proposals_that_conflict_are_superseded() {
     let (_dir, ctx) = scaffolded();
     let store = Store::new(&ctx);
-    let now = ZonedDateTime::now();
-    let make = |marker: &str| {
-        let (work, _) = working_copy(&ctx);
-        edit(work.path(), "ops/deployment.md", |t| {
-            t.replace("## Releasing", &format!("## Releasing\n\n{marker}"))
-        });
-        let desired = amend::scope_files(&ctx, work.path()).unwrap();
-        amend::propose(&ctx, &desired, Some(marker), &now)
-            .unwrap()
-            .proposal
-    };
-    let stale = make("First note.");
-    let fresh = make("Second note.");
-    let old = now
-        .checked_sub(jiff::SignedDuration::from_hours(24 * 4))
-        .unwrap();
-    for id in [&stale.id, &fresh.id] {
-        let mut p = store.load(id).unwrap();
-        p.date = amend::timestamp(&old);
-        store.save(&p).unwrap();
-    }
-    assert!(amend::supersede_stalled(&ctx, &now).unwrap().is_empty());
+    let stale = propose_edit(
+        &ctx,
+        "ops/deployment.md",
+        "First note.",
+        add_after("## Releasing", "First note."),
+    )
+    .proposal;
+    let recent = propose_edit(
+        &ctx,
+        "ops/deployment.md",
+        "Second note.",
+        add_after("## Releasing", "Second note."),
+    )
+    .proposal;
+    backdate(&ctx, &stale.id, 4);
+    assert!(amend::sweep(&ctx, &now()).unwrap().superseded.is_empty());
 
     edit(&ctx.root, "ops/deployment.md", |t| {
         t.replace("## Releasing", "## Shipping")
     });
-    let retired = amend::supersede_stalled(&ctx, &now).unwrap();
-    assert_eq!(retired, vec![stale.id.clone(), fresh.id.clone()]);
+    let sweep = amend::sweep(&ctx, &now()).unwrap();
+    assert_eq!(sweep.superseded, vec![stale.id.clone()]);
     let p = store.load(&stale.id).unwrap();
     assert_eq!(p.status, Status::Superseded);
     assert!(p.decided.is_some());
     validate_against_schema(&serde_json::to_value(&p).unwrap());
-
-    let recent = make_recent(&ctx, &now);
-    edit(&ctx.root, "ops/deployment.md", |t| {
-        t.replace("## Shipping", "## Sending")
-    });
-    assert!(amend::supersede_stalled(&ctx, &now).unwrap().is_empty());
-    assert_eq!(store.load(&recent).unwrap().status, Status::Proposed);
+    assert_eq!(store.load(&recent.id).unwrap().status, Status::Proposed);
 }
 
-fn make_recent(ctx: &Context, now: &ZonedDateTime) -> String {
-    let (work, _) = working_copy(ctx);
-    edit(work.path(), "ops/deployment.md", |t| {
-        t.replace("## Shipping", "## Shipping\n\nRecent.")
+#[test]
+fn read_failures_never_supersede() {
+    let (_dir, ctx) = scaffolded();
+    let p = propose_edit(
+        &ctx,
+        "ops/deployment.md",
+        "Note.",
+        add_after("## Releasing", "Note."),
+    )
+    .proposal;
+    backdate(&ctx, &p.id, 4);
+    std::fs::remove_file(record_path(&ctx, &p.id, "bases.json")).unwrap();
+    edit(&ctx.root, "ops/deployment.md", |t| {
+        t.replace("## Releasing", "## Shipping")
     });
-    let desired = amend::scope_files(ctx, work.path()).unwrap();
-    amend::propose(ctx, &desired, Some("Recent."), now)
-        .unwrap()
-        .proposal
-        .id
+    let sweep = amend::sweep(&ctx, &now()).unwrap();
+    assert!(sweep.superseded.is_empty());
+    assert_eq!(sweep.skipped.len(), 1);
+    assert_eq!(
+        Store::new(&ctx).load(&p.id).unwrap().status,
+        Status::Proposed
+    );
 }
 
 #[test]
 fn rejecting_records_the_decision() {
     let (_dir, ctx) = scaffolded();
-    let (work, _) = working_copy(&ctx);
-    edit(work.path(), "ORCHESTRATE.md", |t| {
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Add a rule.", |t| {
         format!("{t}\nOne more rule.\n")
     });
-    let now = ZonedDateTime::now();
-    let desired = amend::scope_files(&ctx, work.path()).unwrap();
-    let made = amend::propose(&ctx, &desired, Some("Add a rule."), &now).unwrap();
-    let p = amend::reject(&ctx, &made.proposal.id, &now).unwrap();
+    let p = amend::reject(&ctx, &made.proposal.id, &now()).unwrap();
     assert_eq!(p.status, Status::Rejected);
-    assert!(amend::apply(&ctx, &p.id, &now).is_err());
+    assert!(amend::apply(&ctx, &p.id, &now()).is_err());
     assert!(
         !std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md"))
             .unwrap()
@@ -299,8 +624,8 @@ fn rejecting_records_the_decision() {
 #[test]
 fn proposals_without_changes_are_refused() {
     let (_dir, ctx) = scaffolded();
-    let desired = amend::scope_files(&ctx, &ctx.root).unwrap();
-    assert!(amend::propose(&ctx, &desired, None, &ZonedDateTime::now()).is_err());
+    let work = working_copy(&ctx);
+    assert!(amend::propose_from_dir(&ctx, work.path(), None, &now()).is_err());
 }
 
 #[test]
@@ -314,19 +639,21 @@ fn replacements_outside_the_context_are_refused() {
         ".crgp/proposals/x.json",
         "crgp.toml",
     ] {
-        let replacements = vec![(bad.to_string(), "x\n".to_string())];
-        assert!(
-            amend::with_replacements(&ctx, &replacements).is_err(),
-            "{bad}"
+        let r = amend::propose_replacements(
+            &ctx,
+            &[(bad.to_string(), "x\n".to_string())],
+            None,
+            &now(),
         );
+        assert!(r.is_err(), "{bad}");
     }
 }
 
 #[test]
-fn reads_reject_traversal_and_escaping_symlinks() {
+fn reads_reject_traversal_and_symlinks() {
     let (dir, ctx) = scaffolded();
-    assert!(resolve_existing(&ctx, "ops/deployment.md").is_ok());
-    assert!(resolve_existing(&ctx, "OPERATIONS.md").is_ok());
+    assert!(read_context_file(&ctx, "ops/deployment.md").is_ok());
+    assert!(read_context_file(&ctx, "OPERATIONS.md").is_ok());
     for bad in [
         "../x.md",
         "/etc/passwd",
@@ -336,24 +663,22 @@ fn reads_reject_traversal_and_escaping_symlinks() {
         "AGENTS.md",
         "ops/missing.md",
     ] {
-        assert!(resolve_existing(&ctx, bad).is_err(), "{bad}");
+        assert!(read_context_file(&ctx, bad).is_err(), "{bad}");
     }
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("secret.md"), "secret").unwrap();
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(
-            outside.path().join("secret.md"),
-            dir.path().join("ops/leak.md"),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(
-            dir.path().join("crgp.toml"),
-            dir.path().join("ops/inside.md"),
-        )
-        .unwrap();
-        assert!(resolve_existing(&ctx, "ops/leak.md").is_err());
-        assert!(resolve_existing(&ctx, "ops/inside.md").is_err());
-        assert!(writable_target(&ctx, "ops/leak.md").is_err());
-    }
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.md"),
+        dir.path().join("ops/leak.md"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        dir.path().join("crgp.toml"),
+        dir.path().join("ops/inside.md"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("ops/linked")).unwrap();
+    assert!(read_context_file(&ctx, "ops/leak.md").is_err());
+    assert!(read_context_file(&ctx, "ops/inside.md").is_err());
+    assert!(read_context_file(&ctx, "ops/linked/secret.md").is_err());
 }
