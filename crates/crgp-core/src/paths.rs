@@ -110,7 +110,7 @@ mod tests {
     #[test]
     fn accepts_plain_relative_paths() {
         assert_eq!(validate_rel("ops/a.md").unwrap(), "ops/a.md");
-        assert_eq!(validate_rel("./ops//a.md").unwrap(), "ops/a.md");
+        assert_eq!(validate_rel("./ops/./a.md").unwrap(), "ops/a.md");
     }
 
     #[test]
