@@ -1235,6 +1235,11 @@ pub fn apply_with_hook(
         }
         Err(e) => return Err(e),
     };
+    check_sizes(ctx, &changes).map_err(|e| {
+        Error::Refused(format!(
+            "{id} is not applied under the current limits: {e}; reject it, or raise the limit in crgp.toml"
+        ))
+    })?;
     check_journal_size(&changes)?;
     check_collisions(&root, &snap, &changes).map_err(|e| Error::Refused(e.to_string()))?;
     let report = trial(ctx, &root, &snap, &changes, now);

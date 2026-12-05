@@ -261,9 +261,15 @@ impl Snapshot {
             };
             target.retain(|e| e.rel != change.path);
             if let Some(after) = &change.after {
+                let max = ctx.config.limits.max_file_bytes;
+                let content = if after.len() as u64 > max {
+                    Err(problem(ReadError::TooLarge(max)))
+                } else {
+                    Ok(after.clone())
+                };
                 target.push(SnapEntry {
                     rel: change.path.clone(),
-                    content: Ok(after.clone()),
+                    content,
                 });
                 missing.retain(|m| m != &change.path);
             } else if root_files.contains(&change.path.as_str()) {
@@ -334,6 +340,24 @@ mod tests {
         let (_dir, ctx, root) = fixture();
         let alias = root.id().unwrap();
         assert!(Snapshot::take_guarded(&ctx, &root, Some(alias)).is_err());
+    }
+
+    #[test]
+    fn patched_content_over_the_limit_is_a_problem_in_the_trial() {
+        let (dir, _ctx, root) = fixture();
+        let mut config = Config::default();
+        config.limits.max_file_bytes = 16;
+        let ctx = Context::with_config(dir.path(), config).unwrap();
+        let snap = Snapshot::take_from(&ctx, &root).unwrap();
+        let change = FileChange {
+            path: "ops/a.md".into(),
+            before: Some("a\n".into()),
+            after: Some("x".repeat(17)),
+        };
+        let after = snap.with_changes(&ctx, &[change]);
+        assert!(
+            matches!(after.lookup("ops/a.md"), Lookup::Unreadable(p) if p.contains("16 byte limit"))
+        );
     }
 
     #[test]
