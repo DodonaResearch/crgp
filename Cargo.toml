@@ -6,4 +6,4 @@ members = ["crates/crgp-core", "crates/crgp"]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/dodona-research/crgp"
+repository = "https://github.com/DodonaResearch/crgp"

@@ -49,7 +49,7 @@ cargo install --path crates/crgp
 Or straight from the repository:
 
 ```sh
-cargo install --git <repository URL> crgp
+cargo install --git https://github.com/DodonaResearch/crgp crgp
 ```
 
 ## Quick start
