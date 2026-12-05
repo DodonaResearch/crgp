@@ -948,6 +948,8 @@ pub enum Point<'a> {
     BeforeArchive,
     RecoverSync { path: &'a str },
     AfterStage { index: usize },
+    BeforeOwnership { index: usize },
+    RestoreStaged { path: &'a str },
     BeforeRecordSync { id: &'a str },
     BeforeIdentityPublish,
 }
@@ -985,6 +987,8 @@ pub struct JournalChange {
     pub staged: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_perms: Option<JournalPerms>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_staged: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1022,6 +1026,7 @@ fn journal_change(
         after_sha256: c.after.as_deref().map(sha256),
         staged,
         base_perms: perms.map(JournalPerms::from_perms),
+        restore_staged: None,
     }
 }
 
@@ -1038,6 +1043,7 @@ fn check_journal_size(changes: &[FileChange]) -> Result<()> {
             .map(|c| {
                 let mut jc =
                     journal_change(c, Some(format!(".crgp-stage-{}", "0".repeat(24))), None);
+                jc.restore_staged = Some(format!(".crgp-stage-{}", "0".repeat(24)));
                 jc.base_perms = Some(JournalPerms {
                     mode: "7777".into(),
                     uid: u32::MAX,
@@ -1106,22 +1112,21 @@ fn parts_of(rel: &str) -> (Vec<&str>, &str) {
 
 fn discard_staged(root: &Dir, journal: &Journal, state_id: Option<fsx::DirId>) -> Result<()> {
     for c in &journal.changes {
-        let Some(tmp) = &c.staged else {
-            continue;
-        };
-        let (parents, _) = parts_of(&c.path);
-        let fail = |e: io::Error| io_err(Path::new(&c.path), e);
-        let dir = match fsx::open_guarded(root, &parents, false, state_id) {
-            Ok(dir) => dir,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(fail(e)),
-        };
-        match dir.remove_file(tmp) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(fail(e)),
+        for tmp in [&c.staged, &c.restore_staged].into_iter().flatten() {
+            let (parents, _) = parts_of(&c.path);
+            let fail = |e: io::Error| io_err(Path::new(&c.path), e);
+            let dir = match fsx::open_guarded(root, &parents, false, state_id) {
+                Ok(dir) => dir,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(fail(e)),
+            };
+            match dir.remove_file(tmp) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(fail(e)),
+            }
+            dir.sync().map_err(fail)?;
         }
-        dir.sync().map_err(fail)?;
     }
     Ok(())
 }
@@ -1353,6 +1358,17 @@ pub fn apply_with_hook(
                     )));
                 }
             }
+            if let Some(problem) = dir.metadata_problem(name)? {
+                return Err(io::Error::other(format!(
+                    "{} {problem}; crgp only replaces plain files",
+                    c.path
+                )));
+            }
+            if c.after.is_some()
+                && let Some(problem) = dir.inherited_acl_problem()?
+            {
+                return Err(io::Error::other(format!("{}: {problem}", c.path)));
+            }
             let perms = if c.before.is_some() {
                 dir.perms(name)?
             } else {
@@ -1384,10 +1400,18 @@ pub fn apply_with_hook(
     }
     write_journal(&state, &journal)?;
     for (i, (c, s)) in changes.iter().zip(&staged).enumerate() {
-        let created = match (&c.after, &s.staged) {
-            (Some(text), Some(tmp)) => s
+        let created = match (&c.after, &s.staged, s.perms) {
+            (Some(text), Some(tmp), Some(perms)) => s
                 .dir
-                .write_new_with(tmp, text.as_bytes(), s.perms)
+                .create_private(tmp, text.as_bytes())
+                .and_then(|file| {
+                    hook(Point::BeforeOwnership { index: i })
+                        .and_then(|()| fsx::finish_perms(&file, perms))
+                })
+                .and_then(|()| hook(Point::AfterStage { index: i })),
+            (Some(text), Some(tmp), None) => s
+                .dir
+                .write_new_with(tmp, text.as_bytes(), None)
                 .and_then(|()| hook(Point::AfterStage { index: i })),
             _ => Ok(()),
         };
@@ -1446,13 +1470,32 @@ pub fn apply_with_hook(
             }
         }
         let mut rollback_errors = Vec::new();
-        for ((c, s), m) in changes.iter().zip(&staged).zip(&mutated).rev() {
+        for ((c, jc), m) in changes.iter().zip(journal.changes.iter_mut()).zip(&mutated) {
+            jc.restore_staged = (*m && c.before.is_some()).then(fsx::stage_name);
+        }
+        if let Err(err) = write_journal(&state, &journal) {
+            return Err(Error::Refused(format!(
+                "applying {id} failed at {path} ({e}) and the rollback could not be journalled ({err}); run crgp review recover"
+            )));
+        }
+        for (((c, s), m), jc) in changes
+            .iter()
+            .zip(&staged)
+            .zip(&mutated)
+            .zip(&journal.changes)
+            .rev()
+        {
             if !*m {
                 continue;
             }
-            let undone = match &c.before {
-                Some(text) => s.dir.write_atomic_with(&s.name, text.as_bytes(), s.perms),
-                None => match s.dir.remove_file(&s.name) {
+            let undone = match (&c.before, &jc.restore_staged) {
+                (Some(text), Some(tmp)) => s
+                    .dir
+                    .write_new_with(tmp, text.as_bytes(), s.perms)
+                    .and_then(|()| s.dir.rename(tmp, &s.name))
+                    .and_then(|()| s.dir.sync()),
+                (Some(_), None) => Err(io::Error::other("no staging name was journalled")),
+                (None, _) => match s.dir.remove_file(&s.name) {
                     Ok(()) => s.dir.sync(),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => s.dir.sync(),
                     Err(e) => Err(e),
@@ -1558,10 +1601,11 @@ pub fn recover_with_hook(
                 out.finished.push((journal.proposal, decision));
             }
             Phase::Committing => {
+                let mut journal = journal;
                 let unexpected = restore(
                     &root,
                     &state,
-                    &journal,
+                    &mut journal,
                     state_id,
                     ctx.config.limits.max_file_bytes,
                     hook,
@@ -1623,15 +1667,21 @@ fn damaged(c: &JournalChange) -> String {
     )
 }
 
+enum Step {
+    Keep,
+    Write(Vec<u8>),
+    Remove,
+}
+
 fn restore(
     root: &Dir,
     state: &State,
-    journal: &Journal,
+    journal: &mut Journal,
     state_id: Option<fsx::DirId>,
     max: u64,
     hook: &mut dyn FnMut(Point<'_>) -> io::Result<()>,
 ) -> Result<Vec<String>> {
-    let backups = || -> Result<Dir> {
+    let backups = |journal: &Journal| -> Result<Dir> {
         let name = journal
             .backup
             .as_deref()
@@ -1643,6 +1693,7 @@ fn restore(
             .map_err(|e| io_err(&state.path.join("backups").join(name), e))
     };
     let mut unexpected = Vec::new();
+    let mut plan: Vec<(Dir, String, Step)> = Vec::new();
     for c in &journal.changes {
         let (parents, name) = parts_of(&c.path);
         let fail = |e: io::Error| io_err(Path::new(&c.path), e);
@@ -1664,37 +1715,24 @@ fn restore(
         };
         let base = c.base_sha256.as_deref();
         let after = c.after_sha256.as_deref();
-        match (hash.as_deref(), base, after) {
-            (Some(h), Some(b), _) if h == b => {}
-            (Some(h), _, Some(a)) if h == a => {
-                if c.existed_before {
-                    let Some(bytes) = verified_backup(&backups()?, c, max)? else {
-                        unexpected.push(damaged(c));
-                        continue;
-                    };
-                    dir.write_atomic_with(
-                        name,
-                        &bytes,
-                        c.base_perms.as_ref().and_then(JournalPerms::perms),
-                    )
-                    .map_err(fail)?;
-                } else {
-                    dir.remove_file(name).map_err(fail)?;
-                }
-            }
-            (None, Some(_), None) => {
-                let Some(bytes) = verified_backup(&backups()?, c, max)? else {
+        let step = match (hash.as_deref(), base, after) {
+            (Some(h), Some(b), _) if h == b => Step::Keep,
+            (Some(h), _, Some(a)) if h == a && !c.existed_before => Step::Remove,
+            (Some(h), _, Some(a)) if h == a => match verified_backup(&backups(journal)?, c, max)? {
+                Some(bytes) => Step::Write(bytes),
+                None => {
                     unexpected.push(damaged(c));
                     continue;
-                };
-                dir.write_atomic_with(
-                    name,
-                    &bytes,
-                    c.base_perms.as_ref().and_then(JournalPerms::perms),
-                )
-                .map_err(fail)?;
-            }
-            (None, None, _) => {}
+                }
+            },
+            (None, Some(_), None) => match verified_backup(&backups(journal)?, c, max)? {
+                Some(bytes) => Step::Write(bytes),
+                None => {
+                    unexpected.push(damaged(c));
+                    continue;
+                }
+            },
+            (None, None, _) => Step::Keep,
             _ => {
                 unexpected.push(format!(
                     "{} holds content that is neither its state before the apply nor after it; left for the steward",
@@ -1702,11 +1740,58 @@ fn restore(
                 ));
                 continue;
             }
+        };
+        if matches!(step, Step::Write(_)) {
+            if let Some(problem) = dir.metadata_problem(name).map_err(fail)? {
+                unexpected.push(format!("{} {problem}; left for the steward", c.path));
+                continue;
+            }
+            if let Some(problem) = dir.inherited_acl_problem().map_err(fail)? {
+                unexpected.push(format!("{}: {problem}; left for the steward", c.path));
+                continue;
+            }
+        }
+        plan.push((dir, name.to_string(), step));
+    }
+    if !unexpected.is_empty() {
+        return Ok(unexpected);
+    }
+    discard_restore_staged(&plan, journal);
+    for (c, (_, _, step)) in journal.changes.iter_mut().zip(&plan) {
+        c.restore_staged = matches!(step, Step::Write(_)).then(fsx::stage_name);
+    }
+    write_journal(state, journal)?;
+    for (c, (dir, name, step)) in journal.changes.iter().zip(&plan) {
+        let fail = |e: io::Error| io_err(Path::new(&c.path), e);
+        match step {
+            Step::Keep => {}
+            Step::Remove => dir.remove_file(name).map_err(fail)?,
+            Step::Write(bytes) => {
+                let tmp = c.restore_staged.as_deref().unwrap_or_default();
+                dir.write_new_with(
+                    tmp,
+                    bytes,
+                    c.base_perms.as_ref().and_then(JournalPerms::perms),
+                )
+                .map_err(fail)?;
+                hook(Point::RestoreStaged { path: &c.path }).map_err(fail)?;
+                dir.rename(tmp, name).map_err(fail)?;
+            }
         }
         hook(Point::RecoverSync { path: &c.path }).map_err(fail)?;
         dir.sync().map_err(fail)?;
     }
     Ok(unexpected)
+}
+
+fn discard_restore_staged(plan: &[(Dir, String, Step)], journal: &Journal) {
+    for (c, (dir, _, _)) in journal.changes.iter().zip(plan) {
+        if let Some(tmp) = &c.restore_staged
+            && dir.remove_file(tmp).is_ok()
+        {
+            let _ = dir.sync();
+        }
+    }
 }
 
 pub fn reject(ctx: &Context, id: &str, now: &Zoned) -> Result<Proposal> {
