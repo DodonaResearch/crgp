@@ -213,4 +213,81 @@ mod tests {
         assert_eq!(s, 4);
         assert_eq!(matched, vec!["deploy", "dns"]);
     }
+
+    fn write(root: &std::path::Path, rel: &str, text: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn topic(title: &str, purpose: &str, routes: &str) -> String {
+        format!(
+            "---\ntitle: \"{title}\"\nkind: \"topic\"\npurpose: \"{purpose}\"\nroutes: {routes}\nlast_verified: \"2026-12-01\"\n---\n\n# {title}\n"
+        )
+    }
+
+    fn fixture(budget: usize) -> (tempfile::TempDir, Context) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "OPERATIONS.md",
+            "# Index\n\n| If your task involves | Open |\n|---|---|\n| Shipping a release | [ops/deploy.md](ops/deploy.md) |\n| Name servers | [ops/dns.md](ops/dns.md) |\n",
+        );
+        write(
+            root,
+            "ops/deploy.md",
+            &topic(
+                "Deployment",
+                "How services reach production.",
+                "[\"deploy\", \"rollback\"]",
+            ),
+        );
+        write(
+            root,
+            "ops/dns.md",
+            &topic(
+                "Domains",
+                "Registrars and records for each domain.",
+                "[\"DNS\", \"Cloudflare\"]",
+            ),
+        );
+        let mut config = crate::config::Config::default();
+        config.limits.task_load_tokens = budget;
+        let ctx = Context::with_config(root, config).unwrap();
+        (dir, ctx)
+    }
+
+    #[test]
+    fn ranks_by_routes_rows_titles_and_purposes() {
+        let (_dir, ctx) = fixture(10_000);
+        let plan = route(&ctx, "Roll back the deployment", 3).unwrap();
+        assert_eq!(plan.matches[0].path, "ops/deploy.md");
+        assert_eq!(plan.matches.len(), 1);
+        let plan = route(&ctx, "update the DNS records for a domain", 3).unwrap();
+        assert_eq!(plan.matches[0].path, "ops/dns.md");
+        assert_eq!(plan.matches[0].matched, vec!["dns", "domain", "record"]);
+        let plan = route(&ctx, "shipping", 3).unwrap();
+        assert_eq!(plan.matches[0].path, "ops/deploy.md");
+        assert_eq!(plan.matches[0].row.as_deref(), Some("Shipping a release"));
+    }
+
+    #[test]
+    fn estimates_load_and_flags_the_budget() {
+        let (_dir, ctx) = fixture(10_000);
+        let plan = route(&ctx, "deploy dns", 3).unwrap();
+        assert_eq!(plan.matches.len(), 2);
+        let expected: usize =
+            plan.index_tokens + plan.matches.iter().map(|m| m.tokens).sum::<usize>();
+        assert_eq!(plan.total_tokens, expected);
+        assert!(!plan.over_budget);
+        let (_dir, tight) = fixture(10);
+        assert!(route(&tight, "deploy dns", 3).unwrap().over_budget);
+    }
+
+    #[test]
+    fn unmatched_tasks_return_nothing() {
+        let (_dir, ctx) = fixture(10_000);
+        assert!(route(&ctx, "the of and", 3).unwrap().matches.is_empty());
+    }
 }

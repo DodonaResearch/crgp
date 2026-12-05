@@ -97,3 +97,101 @@ pub fn search(ctx: &Context, text: &str, scopes: Scopes) -> Result<Vec<Hit>> {
     }
     Ok(hits)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn write(root: &Path, rel: &str, text: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn fixture() -> (tempfile::TempDir, Context) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "ops/dns.md",
+            "---\ntitle: \"Domains and DNS\"\npurpose: \"Registrars.\"\nroutes: [\"Cloudflare\"]\n---\n\n# DNS\n\n## Renewals\n",
+        );
+        write(
+            root,
+            "ops/deploy.md",
+            "---\ntitle: \"Deploy\"\n---\n\n# Deploy\n\n## DNS cut-over\n\n### dns rollback\n",
+        );
+        write(
+            root,
+            "ops/projects/shop.md",
+            "---\ntitle: \"Shop\"\nrepos: [\"shop-web\"]\n---\n",
+        );
+        write(
+            root,
+            "ops/archive/2026-01-01-dns-move.md",
+            "---\ntitle: \"DNS move\"\n---\n",
+        );
+        let ctx = Context::with_config(root, Config::default()).unwrap();
+        (dir, ctx)
+    }
+
+    fn paths(hits: &[Hit]) -> Vec<String> {
+        hits.iter()
+            .map(|h| match &h.heading {
+                Some(head) => format!("{}\t{head}", h.path),
+                None => h.path.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn frontmatter_matches_win_over_headings() {
+        let (_dir, ctx) = fixture();
+        let hits = search(&ctx, "DNS", Scopes::default()).unwrap();
+        assert_eq!(
+            paths(&hits),
+            vec![
+                "ops/deploy.md\tDNS cut-over",
+                "ops/deploy.md\tdns rollback",
+                "ops/dns.md"
+            ]
+        );
+    }
+
+    #[test]
+    fn routes_and_repos_are_searched_case_insensitively() {
+        let (_dir, ctx) = fixture();
+        assert_eq!(
+            paths(&search(&ctx, "cloudFLARE", Scopes::default()).unwrap()),
+            vec!["ops/dns.md"]
+        );
+        assert_eq!(
+            paths(&search(&ctx, "shop-web", Scopes::default()).unwrap()),
+            vec!["ops/projects/shop.md"]
+        );
+    }
+
+    #[test]
+    fn scopes_select_folders() {
+        let (_dir, ctx) = fixture();
+        let archive = Scopes {
+            archive: true,
+            ..Scopes::default()
+        };
+        assert_eq!(
+            paths(&search(&ctx, "dns move", archive).unwrap()),
+            vec!["ops/archive/2026-01-01-dns-move.md"]
+        );
+        assert!(
+            search(&ctx, "dns move", Scopes::default())
+                .unwrap()
+                .is_empty()
+        );
+        let projects = Scopes {
+            projects: true,
+            ..Scopes::default()
+        };
+        assert!(search(&ctx, "deploy", projects).unwrap().is_empty());
+    }
+}
