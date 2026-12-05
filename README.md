@@ -40,16 +40,18 @@ amendment is applied only if the result passes `crgp check`.
 
 ## Install
 
-You need a Rust toolchain (stable). From a clone of this repository:
+You need a Rust toolchain (stable) on Linux, macOS or another Unix-like system. Install
+with `--locked` so you build the same dependency graph that CI tests. From a clone of
+this repository:
 
 ```sh
-cargo install --path crates/crgp
+cargo install --locked --path crates/crgp
 ```
 
 Or straight from the repository:
 
 ```sh
-cargo install --git https://github.com/DodonaResearch/crgp crgp
+cargo install --locked --git https://github.com/DodonaResearch/crgp crgp
 ```
 
 ## Quick start
@@ -83,6 +85,7 @@ folder upwards that holds `crgp.toml`, then the current folder.
 | `crgp review show ID` | Print a proposal's summary, flags and patch |
 | `crgp review apply ID` | Apply a proposal (steward only) |
 | `crgp review reject ID` | Reject a proposal (steward only) |
+| `crgp review sweep` | Supersede stalled proposals whose patch no longer applies (steward only) |
 | `crgp serve` | Run the MCP server over stdio |
 
 ### What `check` validates
@@ -91,6 +94,9 @@ Errors (exit 1):
 
 * a file in the topics, projects or archive folder that breaks its naming rule;
 * a missing index or orchestration file;
+* an index with no routing table;
+* a symbolic link, a file that is not valid UTF-8, or a file over `max_file_bytes`
+  anywhere in the context;
 * missing or malformed frontmatter, a missing or unknown key, or a `kind` that does not
   match the file's folder;
 * a `last_verified` that is not `YYYY-MM-DD` or lies in the future;
@@ -105,28 +111,42 @@ Errors (exit 1):
 Warnings: the index over its line limit, a task load over the token budget, and a topic
 or project file verified longer ago than the freshness window.
 
+### The routing table
+
+The routing table is any Markdown table in the index (a header row, a separator row and
+data rows) whose rows name context files. A row names a file with a Markdown link, such
+as `[ops/deploy.md](ops/deploy.md)`, or with a plain path, such as `ops/deploy.md`, in
+any column after the first. A row may name several files, in reading order; its task load
+is the index plus every file it names.
+
 ### Measures
 
 | Measure | How it is counted |
 |---|---|
 | Index size | Lines in the index |
-| Task load | Tokens in the index plus one topic file, at `chars_per_token` characters a token |
+| Task load | Tokens in the index plus the files a routing row names, at `chars_per_token` characters a token |
 | Freshness | Standing files whose `last_verified` is older than `freshness_days` |
 | Amendment flow | Proposals waiting, and proposals waiting longer than `stall_days` |
 
 ### Amendments
 
 1. An agent, or a person, edits a working copy and runs `crgp propose --from DIR`, or
-   an agent calls the `propose_amendment` MCP tool. Either way `crgp` writes three files
-   to the state folder: a unified patch, a JSON record valid against
-   `schema/proposal.schema.json`, and a Markdown summary. A result that fails `check` is
-   flagged in the record.
+   an agent calls the `propose_amendment` MCP tool, which changes only the files it
+   names. Either way `crgp` publishes one folder per proposal in the state folder,
+   atomically: a unified patch, a JSON record valid against
+   `schema/proposal.schema.json`, a Markdown summary, and a hash of every file the patch
+   is based on. A result that fails `check` is flagged in the record.
 2. A steward reads it with `crgp review show ID`.
-3. `crgp review apply ID` patches a trial copy, refuses if `check` fails on it, backs up
-   every file it will touch, applies the patch and marks the proposal `applied`.
-   `crgp review reject ID` marks it `rejected`.
+3. `crgp review apply ID` takes the state folder's lock, refuses if any file the patch is
+   based on has changed since the proposal was made, patches a trial copy, refuses if
+   `check` fails on it, backs up every file it will touch, stages every write, then
+   commits. If a write fails part way, every change is rolled back; if the rollback
+   itself fails, a journal in the state folder names the backups to restore from, and no
+   further decision is taken until it is cleared. `crgp review reject ID` marks a
+   proposal `rejected` under the same lock.
 4. A proposal still waiting after the stall period whose patch no longer applies is
-   marked `superseded` the next time `review` or `propose` runs.
+   marked `superseded` by `crgp review sweep`, which also runs whenever `review` or
+   `propose` runs. A proposal that cannot be read is reported and left as it is.
 
 Every state change records a `decided` timestamp. Applied and rejected records are
 copied to the state folder's archive.
@@ -149,13 +169,24 @@ task_load_tokens = 10000
 freshness_days = 90
 chars_per_token = 4
 stall_days = 3
+max_file_bytes = 1048576
+max_amendment_bytes = 4194304
+max_files = 10000
+max_waiting_proposals = 20
 
 [text]
 banned_chars = []
 ```
 
 * Paths are relative to the context root. `state` may also be absolute or start with
-  `~`; it holds proposals, backups and the archive of decided proposals.
+  `~`; it holds proposals, backups, the apply journal and the archive of decided
+  proposals. No part of its path may be a symbolic link.
+* `crgp` never follows a symbolic link inside the context, and never reads the state
+  folder as part of the context.
+* `max_file_bytes` caps every file `crgp` reads or proposes; `max_amendment_bytes` caps
+  the total size of one proposal; `max_files` caps how many files a context may hold;
+  `max_waiting_proposals` caps how many proposals may wait at once.
+* `stall_days` and `freshness_days` must lie between 0 and 36,500.
 * `banned_chars` is a per-context house rule, written as code points. For example,
   `banned_chars = ["U+2013", "U+2014"]` bans en and em dashes.
 * Set `orchestration = ""` for a context without an orchestration file.
@@ -168,7 +199,8 @@ banned_chars = []
   purpose and kind in each resource's metadata.
 * **Tools:** `search`, `route`, `read_file`, `check`, `audit`, `propose_amendment` and
   `list_proposals`. `read_file` takes a context-relative path and refuses absolute
-  paths, `..` and symbolic links that leave the root.
+  paths, `..` and symbolic links. Every tool reads the context through the same scoped
+  snapshot, so none of them follows a symbolic link or reads the state folder.
 * **Prompts:** `amend` (how to record a new fact as an amendment) and `prune` (find stale
   or duplicated text in the files you opened).
 
@@ -228,7 +260,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-CI runs the same three steps on Linux and macOS for every push and pull request.
+CI runs the same three steps on Linux and macOS for every push and pull request, plus
+`cargo deny` (advisories, bans, licences and sources, configured in `deny.toml`), a
+secret scan and CodeQL.
 
 ## Licence
 

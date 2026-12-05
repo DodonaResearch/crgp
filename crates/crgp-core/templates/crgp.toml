@@ -11,6 +11,10 @@ task_load_tokens = 10000
 freshness_days = 90
 chars_per_token = 4
 stall_days = 3
+max_file_bytes = 1048576
+max_amendment_bytes = 4194304
+max_files = 10000
+max_waiting_proposals = 20
 
 [text]
 banned_chars = []
