@@ -236,3 +236,139 @@ async fn serve_exposes_read_and_propose_but_never_apply() {
 
     client.cancel().await.unwrap();
 }
+
+fn init_with_concurrency(concurrency: usize) -> tempfile::TempDir {
+    let dir = init();
+    let config = dir.path().join("crgp.toml");
+    let text = std::fs::read_to_string(&config).unwrap().replace(
+        "mcp_concurrency = 2",
+        &format!("mcp_concurrency = {concurrency}"),
+    );
+    std::fs::write(&config, text).unwrap();
+    dir
+}
+
+async fn client_for(root: &std::path::Path) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
+    let root = root.to_path_buf();
+    let transport = TokioChildProcess::new(
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_crgp")).configure(|cmd| {
+            cmd.arg("--root")
+                .arg(&root)
+                .arg("serve")
+                .env_remove("CRGP_ROOT");
+        }),
+    )
+    .unwrap();
+    ().serve(transport).await.unwrap()
+}
+
+#[tokio::test]
+async fn audit_completes_with_a_single_permit() {
+    let dir = init_with_concurrency(1);
+    let client = client_for(dir.path()).await;
+    let audit = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        client.call_tool(CallToolRequestParams::new("audit").with_arguments(args(json!({})))),
+    )
+    .await
+    .expect("audit must not deadlock")
+    .unwrap();
+    assert_ne!(audit.is_error, Some(true), "{}", text_of(&audit));
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn overlapping_audits_complete_with_two_permits() {
+    let dir = init_with_concurrency(2);
+    let client = client_for(dir.path()).await;
+    let call =
+        || client.call_tool(CallToolRequestParams::new("audit").with_arguments(args(json!({}))));
+    let both = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(call(), call(), call())
+    })
+    .await
+    .expect("overlapping audits must not deadlock");
+    for result in [both.0, both.1, both.2] {
+        assert_ne!(result.unwrap().is_error, Some(true));
+    }
+    let searched = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        client.call_tool(
+            CallToolRequestParams::new("search").with_arguments(args(json!({"text": "rollback"}))),
+        ),
+    )
+    .await
+    .expect("later calls still run")
+    .unwrap();
+    assert_ne!(searched.is_error, Some(true));
+    client.cancel().await.unwrap();
+}
+
+#[test]
+fn a_slow_reader_applies_backpressure_instead_of_queuing_without_bound() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = init();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_crgp"))
+        .arg("--root")
+        .arg(dir.path())
+        .arg("serve")
+        .env_remove("CRGP_ROOT")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let total = 4000;
+    let finished = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let finished = Arc::clone(&finished);
+        std::thread::spawn(move || {
+            let mut out = String::new();
+            out.push_str("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"slow\",\"version\":\"1\"}}}\n");
+            out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+            stdin.write_all(out.as_bytes()).unwrap();
+            for id in 1..=total {
+                let line = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"search\",\"arguments\":{{\"text\":\"rollback\"}}}}}}\n"
+                );
+                if stdin.write_all(line.as_bytes()).is_err() {
+                    return;
+                }
+            }
+            finished.store(true, Ordering::SeqCst);
+            drop(stdin);
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(
+        !finished.load(Ordering::SeqCst),
+        "the server kept reading requests while nobody read its responses"
+    );
+    let reader = std::thread::spawn(move || {
+        let mut responses = 0;
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if line.contains("\"id\"") {
+                responses += 1;
+            }
+            if responses > total {
+                break;
+            }
+        }
+        responses
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !finished.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(finished.load(Ordering::SeqCst), "the writer never finished");
+    writer.join().unwrap();
+    let responses = reader.join().unwrap();
+    assert_eq!(responses, total + 1);
+    let _ = child.kill();
+    let _ = child.wait();
+}

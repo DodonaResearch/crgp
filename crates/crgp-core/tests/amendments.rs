@@ -2168,3 +2168,172 @@ fn an_interruption_while_recovery_writes_is_recoverable() {
     );
     assert!(check(&ctx, today()).unwrap().ok());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_macos_acl_is_refused_before_any_write() {
+    let (_dir, ctx) = scaffolded();
+    let made = propose_edit(
+        &ctx,
+        "ops/deployment.md",
+        "Line.",
+        add_after("## Releasing", "Line."),
+    );
+    let target = ctx.root.join("ops/deployment.md");
+    let before = std::fs::read_to_string(&target).unwrap();
+    let status = std::process::Command::new("chmod")
+        .arg("+a")
+        .arg("everyone deny delete")
+        .arg(&target)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let err = amend::apply(&ctx, &made.proposal.id, &now()).unwrap_err();
+    assert!(err.to_string().contains("access control list"), "{err}");
+    assert!(!err.to_string().contains("rolled back"), "{err}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
+    assert!(journal_files(&ctx).is_empty());
+    assert!(staged_files(&ctx).is_empty());
+    let _ = std::process::Command::new("chmod")
+        .arg("-N")
+        .arg(&target)
+        .status();
+    let folder = ctx.root.join("ops");
+    let status = std::process::Command::new("chmod")
+        .arg("+a")
+        .arg("everyone deny add_file,file_inherit")
+        .arg(&folder)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let err = amend::apply(&ctx, &made.proposal.id, &now()).unwrap_err();
+    let _ = std::process::Command::new("chmod")
+        .arg("-N")
+        .arg(&folder)
+        .status();
+    assert!(err.to_string().contains("access control list"), "{err}");
+}
+
+#[test]
+fn an_apply_that_crosses_the_context_byte_budget_is_refused() {
+    let (_dir, ctx) = scaffolded();
+    let current = crgp_core::snapshot::Snapshot::take(&ctx)
+        .unwrap()
+        .byte_count;
+    let capped = with_limits(&ctx, |c| c.limits.max_context_bytes = current + 50);
+    assert!(check(&capped, today()).unwrap().ok());
+    let made = amend::propose_replacements(
+        &capped,
+        &[(
+            "ORCHESTRATE.md".into(),
+            format!(
+                "{}\n{}\n",
+                read_context_file(&ctx, "ORCHESTRATE.md").unwrap(),
+                "x".repeat(200)
+            ),
+        )],
+        Some("Grow."),
+        &now(),
+    )
+    .unwrap();
+    assert!(!made.check.ok());
+    let before = std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap();
+    let err = amend::apply(&capped, &made.proposal.id, &now()).unwrap_err();
+    assert!(err.to_string().contains("max_context_bytes"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        before
+    );
+    assert!(journal_files(&capped).is_empty());
+    assert!(check(&capped, today()).unwrap().ok());
+    let small = amend::propose_replacements(
+        &capped,
+        &[(
+            "ORCHESTRATE.md".into(),
+            format!(
+                "{}\nShort.\n",
+                read_context_file(&ctx, "ORCHESTRATE.md").unwrap()
+            ),
+        )],
+        Some("Small."),
+        &now(),
+    )
+    .unwrap();
+    amend::apply(&capped, &small.proposal.id, &now()).unwrap();
+}
+
+#[test]
+fn a_permissions_change_after_staging_is_never_overwritten() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, ctx) = scaffolded();
+    let file = ctx.root.join("ORCHESTRATE.md");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let made = propose_edit(&ctx, "ORCHESTRATE.md", "Rule.", |t| format!("{t}\nRule.\n"));
+    let before = std::fs::read_to_string(&file).unwrap();
+    let target = file.clone();
+    let err = amend::apply_with_hook(&ctx, &made.proposal.id, &now(), &mut |point| {
+        if matches!(point, Point::BeforeCommit { index: 0, .. }) {
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("mode, owner or group"), "{err}");
+    assert_eq!(mode_of(&file), 0o600);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    assert!(journal_files(&ctx).is_empty());
+    assert!(staged_files(&ctx).is_empty());
+}
+
+#[test]
+fn a_failed_restore_cleanup_keeps_the_staging_name_for_a_retry() {
+    if running_as_root() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, ctx) = scaffolded();
+    let (made, a, b) = two_file_proposal(&ctx);
+    let id = made.proposal.id.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = amend::apply_with_hook(&ctx, &id, &now(), &mut |point| {
+            if matches!(point, Point::BeforeSync { index: 1, .. }) {
+                panic!("simulated crash");
+            }
+            Ok(())
+        });
+    }));
+    assert!(crashed.is_err());
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = amend::recover_with_hook(&ctx, &now(), &mut |point| {
+            if matches!(point, Point::RestoreStaged { .. }) {
+                panic!("simulated crash during restore");
+            }
+            Ok(())
+        });
+    }));
+    assert!(crashed.is_err());
+    let orphans = staged_files(&ctx);
+    assert_eq!(orphans.len(), 1);
+    let journal_before =
+        std::fs::read_to_string(journal_dir(&ctx).join(format!("{id}.json"))).unwrap();
+    assert!(journal_before.contains(&orphans[0]));
+    let root_mode = mode_of(&ctx.root);
+    std::fs::set_permissions(&ctx.root, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let failed = amend::recover(&ctx, &now());
+    std::fs::set_permissions(&ctx.root, std::fs::Permissions::from_mode(root_mode)).unwrap();
+    assert!(failed.is_err(), "{failed:?}");
+    let journal_after =
+        std::fs::read_to_string(journal_dir(&ctx).join(format!("{id}.json"))).unwrap();
+    assert!(journal_after.contains(&orphans[0]), "{journal_after}");
+    let done = amend::recover(&ctx, &now()).unwrap();
+    assert_eq!(done.restored, vec![id]);
+    assert!(staged_files(&ctx).is_empty());
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ORCHESTRATE.md")).unwrap(),
+        a
+    );
+    assert_eq!(
+        std::fs::read_to_string(ctx.root.join("ops/deployment.md")).unwrap(),
+        b
+    );
+}
