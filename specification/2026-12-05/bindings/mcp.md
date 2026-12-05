@@ -136,8 +136,8 @@ path or a refused proposal, **MUST** return a result with `isError: true` and th
 as text, as [Errors](#errors) requires.
 
 The input schemas below are normative. A server **MAY** add `"$schema"`, descriptions and
-annotations such as `"format"`, and **MAY** express `FileReplacement` through `$defs` and `$ref`, provided the set of
-accepted inputs is the same.
+annotations such as `"format"`, and **MAY** express `FileReplacement` through `$defs` and
+`$ref`, provided the set of accepted inputs is the same.
 
 | Tool | Reads | Writes |
 |---|---|---|
