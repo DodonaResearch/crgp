@@ -24,6 +24,7 @@ pub enum Lookup<'a> {
 pub struct Snapshot {
     pub entries: Vec<SnapEntry>,
     pub missing: Vec<String>,
+    pub file_count: usize,
 }
 
 fn decode(bytes: Vec<u8>) -> std::result::Result<String, String> {
@@ -164,6 +165,7 @@ impl Snapshot {
             }
         }
         let mut snap = Snapshot {
+            file_count: walker.count.min(ctx.config.limits.max_files),
             entries: walker.entries,
             missing: Vec::new(),
         };
@@ -253,7 +255,19 @@ impl Snapshot {
             }
         }
         let mut missing = self.missing.clone();
+        let mut count = self.file_count;
+        let mut created: Vec<String> = Vec::new();
         for change in changes {
+            let is_root = root_files.contains(&change.path.as_str());
+            if !is_root {
+                let present = self.contains(&change.path);
+                if change.after.is_some() && !present {
+                    count += 1;
+                    created.push(change.path.clone());
+                } else if change.after.is_none() && present {
+                    count = count.saturating_sub(1);
+                }
+            }
             let target = if root_files.contains(&change.path.as_str()) {
                 &mut roots
             } else {
@@ -283,10 +297,19 @@ impl Snapshot {
                 .cmp(&b.rel.split('/').collect::<Vec<_>>())
         });
         roots.sort_by_key(|e| root_files.iter().position(|r| *r == e.rel));
+        let max = ctx.config.limits.max_files;
+        if count > max {
+            for entry in scoped.iter_mut().filter(|e| created.contains(&e.rel)) {
+                entry.content = Err(format!(
+                    "would make the context hold {count} files, over the limit of {max}"
+                ));
+            }
+        }
         scoped.extend(roots);
         Snapshot {
             entries: scoped,
             missing,
+            file_count: count,
         }
     }
 }
