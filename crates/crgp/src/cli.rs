@@ -434,10 +434,24 @@ fn run_review(ctx: &Context, action: Review) -> Result<ExitCode> {
         for id in &done.discarded {
             println!("Discarded the staged files of {id}; nothing had been changed.");
         }
-        if done.restored.is_empty() && done.finished.is_empty() && done.discarded.is_empty() {
+        for (id, problems) in &done.unresolved {
+            println!("Could not recover {id} safely; the journal is kept:");
+            for p in problems {
+                println!("  {}", escape_line(p));
+            }
+        }
+        if done.restored.is_empty()
+            && done.finished.is_empty()
+            && done.discarded.is_empty()
+            && done.unresolved.is_empty()
+        {
             println!("Nothing to recover.");
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(if done.unresolved.is_empty() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        });
     }
     let swept = match amend::sweep(ctx, &now) {
         Ok(swept) => swept,
