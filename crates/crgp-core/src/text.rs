@@ -57,9 +57,41 @@ pub fn code_point(c: char) -> String {
     format!("U+{:04X}", c as u32)
 }
 
+pub fn is_unsafe_control(c: char) -> bool {
+    (c.is_control() && c != '\n' && c != '\t')
+        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+pub fn escape_terminal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is_unsafe_control(c) {
+            out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub fn escape_line(text: &str) -> String {
+    escape_terminal(text).replace('\n', "\\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escapes_terminal_controls_but_keeps_layout() {
+        assert_eq!(escape_terminal("a\u{1b}[2Jb"), "a\\u{001b}[2Jb");
+        assert_eq!(escape_terminal("line\n\tindent"), "line\n\tindent");
+        assert_eq!(escape_terminal("x\ry"), "x\\u{000d}y");
+        assert_eq!(escape_terminal("\u{202e}abc"), "\\u{202e}abc");
+        assert_eq!(escape_terminal("\u{9b}31m"), "\\u{009b}31m");
+        assert_eq!(escape_line("one\ntwo"), "one\\ntwo");
+        assert_eq!(escape_terminal("caf\u{e9}"), "caf\u{e9}");
+    }
 
     #[test]
     fn splits_like_python_splitlines() {

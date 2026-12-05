@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::config::Context;
 use crate::error::{Error, Result};
@@ -52,55 +52,14 @@ pub fn scoped_rel(ctx: &Context, rel: &str) -> Result<String> {
     Ok(clean)
 }
 
-pub fn resolve_existing(ctx: &Context, rel: &str) -> Result<PathBuf> {
-    let clean = scoped_rel(ctx, rel)?;
-    let root = std::fs::canonicalize(&ctx.root)
-        .map_err(|e| Error::Path(format!("context root {}: {e}", ctx.root.display())))?;
-    let path = ctx.root.join(&clean);
-    let real = std::fs::canonicalize(&path)
-        .map_err(|_| Error::Path(format!("{clean:?} does not exist")))?;
-    let inside = real
-        .strip_prefix(&root)
-        .map_err(|_| Error::Path(format!("{clean:?} resolves outside the context root")))?;
-    let inside = crate::model::rel_string(inside);
-    if !ctx.in_scope(&inside) {
-        return Err(Error::Path(format!(
-            "{clean:?} resolves to {inside:?}, which is not a context file"
-        )));
-    }
-    if !real.is_file() {
-        return Err(Error::Path(format!("{clean:?} is not a file")));
-    }
-    Ok(real)
-}
-
-pub fn writable_target(ctx: &Context, rel: &str) -> Result<PathBuf> {
-    let clean = scoped_rel(ctx, rel)?;
-    let root = std::fs::canonicalize(&ctx.root)
-        .map_err(|e| Error::Path(format!("context root {}: {e}", ctx.root.display())))?;
-    let path = root.join(&clean);
-    if let Ok(meta) = std::fs::symlink_metadata(&path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(Error::Path(format!(
-            "{clean:?} is a symbolic link; refusing to write through it"
-        )));
-    }
-    let mut ancestor = path.parent();
-    while let Some(dir) = ancestor {
-        if dir.exists() {
-            let real = std::fs::canonicalize(dir)
-                .map_err(|e| Error::Path(format!("{}: {e}", dir.display())))?;
-            if !real.starts_with(&root) {
-                return Err(Error::Path(format!(
-                    "{clean:?} would be written outside the context root"
-                )));
-            }
-            break;
-        }
-        ancestor = dir.parent();
-    }
-    Ok(path)
+pub fn case_collision<'a, I>(existing: I, new: &str) -> Option<&'a str>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let lower = new.to_lowercase();
+    existing
+        .into_iter()
+        .find(|e| *e != new && e.to_lowercase() == lower)
 }
 
 #[cfg(test)]
@@ -111,6 +70,22 @@ mod tests {
     fn accepts_plain_relative_paths() {
         assert_eq!(validate_rel("ops/a.md").unwrap(), "ops/a.md");
         assert_eq!(validate_rel("./ops/./a.md").unwrap(), "ops/a.md");
+    }
+
+    #[test]
+    fn detects_case_insensitive_collisions() {
+        let existing = ["ops/deploy.md", "ops/DNS.md", "OPERATIONS.md"];
+        assert_eq!(
+            case_collision(existing, "ops/Deploy.md"),
+            Some("ops/deploy.md")
+        );
+        assert_eq!(case_collision(existing, "ops/dns.md"), Some("ops/DNS.md"));
+        assert_eq!(
+            case_collision(existing, "operations.md"),
+            Some("OPERATIONS.md")
+        );
+        assert_eq!(case_collision(existing, "ops/deploy.md"), None);
+        assert_eq!(case_collision(existing, "ops/new.md"), None);
     }
 
     #[test]

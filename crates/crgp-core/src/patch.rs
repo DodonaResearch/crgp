@@ -156,12 +156,12 @@ where
             }
             FileOperation::Delete(p) => {
                 let path = strip_side(p);
-                let before =
-                    read(&path).ok_or_else(|| Error::Patch(format!("{path}: does not exist")))?;
+                let before = read(&path)
+                    .ok_or_else(|| Error::Conflict(format!("{path}: does not exist")))?;
                 let after = diffy::apply(&before, text)
-                    .map_err(|e| Error::Patch(format!("{path}: {e}")))?;
+                    .map_err(|e| Error::Conflict(format!("{path}: {e}")))?;
                 if !after.is_empty() {
-                    return Err(Error::Patch(format!(
+                    return Err(Error::Conflict(format!(
                         "{path}: the file has changed since the patch was made"
                     )));
                 }
@@ -176,10 +176,10 @@ where
                 if strip_side(original) != path {
                     return Err(Error::Patch(format!("{path}: renames are not supported")));
                 }
-                let before =
-                    read(&path).ok_or_else(|| Error::Patch(format!("{path}: does not exist")))?;
+                let before = read(&path)
+                    .ok_or_else(|| Error::Conflict(format!("{path}: does not exist")))?;
                 let after = diffy::apply(&before, text)
-                    .map_err(|e| Error::Patch(format!("{path}: {e}")))?;
+                    .map_err(|e| Error::Conflict(format!("{path}: {e}")))?;
                 FileChange {
                     path,
                     before: Some(before),

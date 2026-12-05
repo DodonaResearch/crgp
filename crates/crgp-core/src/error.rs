@@ -17,6 +17,8 @@ pub enum Error {
     Proposal(String),
     #[error("{0}")]
     Refused(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("{0}")]
     Exists(String),
     #[error("json: {0}")]
