@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result, io_at};
 use crate::fsx::{Dir, ReadError};
 use crate::model::Kind;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub const CONFIG_FILE: &str = "crgp.toml";
 pub const ROOT_ENV: &str = "CRGP_ROOT";
@@ -103,6 +103,7 @@ pub struct Context {
     resolved_root: PathBuf,
     handle: Option<Arc<Dir>>,
     state: StateLocation,
+    state_handle: Arc<Mutex<Option<Arc<Dir>>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,7 +206,13 @@ impl Context {
             resolved_root,
             handle,
             state,
+            state_handle: Arc::new(Mutex::new(None)),
         };
+        if let StateLocation::Outside(path) = &ctx.state
+            && let Ok(dir) = Dir::open_absolute(path, false)
+        {
+            *ctx.state_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(dir));
+        }
         ctx.validate_state()?;
         Ok(ctx)
     }
@@ -259,6 +266,25 @@ impl Context {
 
     pub fn resolved_root(&self) -> &Path {
         &self.resolved_root
+    }
+
+    pub fn external_state(&self, create: bool) -> std::io::Result<Option<Dir>> {
+        let StateLocation::Outside(path) = &self.state else {
+            return Ok(None);
+        };
+        let mut slot = self.state_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dir) = slot.as_ref() {
+            return dir.try_clone().map(Some);
+        }
+        match Dir::open_absolute(path, create) {
+            Ok(dir) => {
+                let copy = dir.try_clone()?;
+                *slot = Some(Arc::new(dir));
+                Ok(Some(copy))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn root_handle(&self) -> std::io::Result<Dir> {
@@ -498,31 +524,36 @@ fn locate_state(state: &str, root: &Path, handle: Option<&Dir>) -> Result<StateL
             "state {state} must not contain '.' or '..'"
         )));
     }
-    let parts: Vec<&std::ffi::OsStr> = absolute
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(n) => Some(n),
-            _ => None,
-        })
-        .collect();
+    let inside = || {
+        Error::Config(format!(
+            "state {state} lies inside the context root; write it relative to the context root instead, such as \".crgp\""
+        ))
+    };
     let root_id = handle.and_then(|d| d.id().ok());
-    let mut prefix = PathBuf::from("/");
-    for (i, part) in parts.iter().enumerate() {
-        if prefix_is_root(&prefix, root, root_id) {
-            let rest: Vec<String> = parts[i..]
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect();
-            return Ok(StateLocation::Inside(rest.join("/")));
+    for prefix in absolute.ancestors() {
+        if prefix_is_root(prefix, root, root_id) {
+            return Err(inside());
         }
-        prefix.push(part);
     }
-    if prefix_is_root(&prefix, root, root_id) {
-        return Err(Error::Config(format!(
-            "state {state} is or contains the context root"
-        )));
+    let resolved = resolve(&absolute, true);
+    if resolved.starts_with(root) {
+        return Err(inside());
     }
-    Ok(StateLocation::Outside(resolve(&absolute, true)))
+    if let Some(id) = root_id {
+        for ancestor in resolved.ancestors() {
+            if no_follow_identity(ancestor) == Some(id) || identity(ancestor) == Some(id) {
+                return Err(inside());
+            }
+        }
+    }
+    Ok(StateLocation::Outside(resolved))
+}
+
+fn no_follow_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|m| (m.dev(), m.ino()))
 }
 
 fn prefix_is_root(prefix: &Path, root: &Path, root_id: Option<Id>) -> bool {
@@ -927,10 +958,38 @@ mod tests {
             inside("cache/state"),
             StateLocation::Inside("cache/state".into())
         );
-        let absolute = root.join("cache/state").to_string_lossy().into_owned();
-        assert_eq!(
-            inside(&absolute),
-            StateLocation::Inside("cache/state".into())
+        let refused = |state: String| {
+            let err = Context::with_config(
+                root,
+                Config {
+                    state,
+                    ..Config::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("relative to the context root"),
+                "{err}"
+            );
+        };
+        refused(root.join("cache/state").to_string_lossy().into_owned());
+        std::fs::create_dir_all(root.join("cache/inner")).unwrap();
+        let aliases = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(root.join("cache/inner"), aliases.path().join("alias")).unwrap();
+        refused(
+            aliases
+                .path()
+                .join("alias/state")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        std::os::unix::fs::symlink(root.join("cache"), aliases.path().join("cache")).unwrap();
+        refused(
+            aliases
+                .path()
+                .join("cache/inner")
+                .to_string_lossy()
+                .into_owned(),
         );
         let outside = tempfile::tempdir().unwrap();
         let path = outside.path().join("state").to_string_lossy().into_owned();

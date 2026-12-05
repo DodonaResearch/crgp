@@ -44,7 +44,7 @@ pub fn open_root(ctx: &Context) -> Result<Dir> {
 pub fn state_id(ctx: &Context, root: &Dir) -> Option<(u64, u64)> {
     let dir = match ctx.state_rel() {
         Some(rel) if !rel.is_empty() => root.sub_path(&rel, false).ok()?,
-        _ => Dir::open_absolute(&ctx.state_dir(), false).ok()?,
+        _ => ctx.external_state(false).ok()??,
     };
     dir.id().ok()
 }
