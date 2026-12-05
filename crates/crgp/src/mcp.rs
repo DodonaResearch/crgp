@@ -33,6 +33,9 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+const SUMMARY_LIST_CHARS: usize = 200;
+const LIST_FILES: usize = 20;
+
 pub const RESOURCE_PREFIX: &str = "crgp://context/";
 
 #[derive(Clone)]
@@ -153,6 +156,7 @@ struct ProposalView {
     decided: Option<String>,
     summary: String,
     files: Vec<String>,
+    files_total: usize,
     added_lines: u64,
     removed_lines: u64,
     flags: Vec<String>,
@@ -174,6 +178,35 @@ where
         Ok(Err(e)) => Err(e.to_string()),
         Err(e) => Err(format!("the request failed: {e}")),
     }
+}
+
+fn without_host(proposal: &crgp_core::amend::Proposal) -> serde_json::Value {
+    let mut record = serde_json::to_value(proposal).unwrap_or_default();
+    if let Some(object) = record.as_object_mut() {
+        object.remove("host");
+    }
+    record
+}
+
+pub fn scrub(ctx: &Context, message: &str) -> String {
+    let mut out = message.to_string();
+    let state = ctx.state_dir().display().to_string();
+    let roots = [
+        ctx.resolved_root().display().to_string(),
+        ctx.root.display().to_string(),
+    ];
+    out = out
+        .replace(&format!("{state}/"), "<state folder>/")
+        .replace(&state, "<state folder>");
+    for root in roots {
+        if root.is_empty() || root == "." {
+            continue;
+        }
+        out = out
+            .replace(&format!("{root}/"), "")
+            .replace(&root, "<context root>");
+    }
+    out
 }
 
 fn tool_error(message: impl Into<String>) -> Result<CallToolResult, ErrorData> {
@@ -212,6 +245,10 @@ impl CrgpServer {
         }
     }
 
+    fn fail(&self, message: impl Into<String>) -> Result<CallToolResult, ErrorData> {
+        tool_error(scrub(&self.ctx, &message.into()))
+    }
+
     #[cfg(test)]
     pub fn peak_in_flight(&self) -> usize {
         self.stats.peak.load(Ordering::SeqCst)
@@ -244,7 +281,7 @@ impl CrgpServer {
         let ctx = Arc::clone(&self.ctx);
         match blocking(move || search(&ctx, &args.text, scopes)).await {
             Ok(hits) => json_result(&hits),
-            Err(e) => tool_error(e),
+            Err(e) => self.fail(e),
         }
     }
 
@@ -259,7 +296,7 @@ impl CrgpServer {
         let ctx = Arc::clone(&self.ctx);
         match blocking(move || route(&ctx, &args.task, args.limit.unwrap_or(3))).await {
             Ok(plan) => json_result(&plan),
-            Err(e) => tool_error(e),
+            Err(e) => self.fail(e),
         }
     }
 
@@ -273,7 +310,7 @@ impl CrgpServer {
     ) -> Result<CallToolResult, ErrorData> {
         match model::read_context_file(&self.ctx, &args.path) {
             Ok(text) => Ok(CallToolResult::success(vec![ContentBlock::text(text)])),
-            Err(e) => tool_error(e.to_string()),
+            Err(e) => self.fail(e.to_string()),
         }
     }
 
@@ -291,7 +328,7 @@ impl CrgpServer {
                 let report = if args.strict { report.strict() } else { report };
                 json_result(&report)
             }
-            Err(e) => tool_error(e),
+            Err(e) => self.fail(e),
         }
     }
 
@@ -303,7 +340,7 @@ impl CrgpServer {
         let ctx = Arc::clone(&self.ctx);
         match blocking(move || audit::audit(&ctx, &jiff::ZonedDateTime::now())).await {
             Ok(report) => json_result(&report),
-            Err(e) => tool_error(e),
+            Err(e) => self.fail(e),
         }
     }
 
@@ -316,7 +353,7 @@ impl CrgpServer {
         Parameters(args): Parameters<ProposeArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         if args.files.is_empty() {
-            return tool_error("give at least one file");
+            return self.fail("give at least one file");
         }
         let replacements: Vec<(String, String)> = args
             .files
@@ -336,11 +373,11 @@ impl CrgpServer {
         .await;
         match proposed {
             Ok(made) => json_result(&serde_json::json!({
-                "proposal": made.proposal,
+                "proposal": without_host(&made.proposal),
                 "check_errors": made.check.errors,
                 "next_step": format!("A steward reviews it with: crgp review show {}", made.proposal.id),
             })),
-            Err(e) => tool_error(e),
+            Err(e) => self.fail(e),
         }
     }
 
@@ -352,9 +389,9 @@ impl CrgpServer {
         &self,
         Parameters(args): Parameters<ListProposalsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let all = match Store::new(&self.ctx).list() {
-            Ok(all) => all,
-            Err(e) => return tool_error(e.to_string()),
+        let (all, unreadable) = match Store::new(&self.ctx).list_report() {
+            Ok(found) => found,
+            Err(e) => return self.fail(e.to_string()),
         };
         let wanted = args
             .status
@@ -370,13 +407,25 @@ impl CrgpServer {
                 id: p.id,
                 date: p.date,
                 decided: p.decided,
-                summary: p.summary,
-                files: p.files,
+                summary: p
+                    .summary
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(SUMMARY_LIST_CHARS)
+                    .collect(),
+                files_total: p.files.len(),
+                files: p.files.into_iter().take(LIST_FILES).collect(),
                 added_lines: p.added_lines,
                 removed_lines: p.removed_lines,
             })
             .collect();
-        json_result(&views)
+        let unreadable: Vec<serde_json::Value> = unreadable
+            .into_iter()
+            .map(|(id, problem)| serde_json::json!({"id": id, "problem": scrub(&self.ctx, &problem)}))
+            .collect();
+        json_result(&serde_json::json!({"proposals": views, "unreadable": unreadable}))
     }
 }
 
@@ -514,7 +563,7 @@ impl ServerHandler for CrgpServer {
             .strip_prefix(RESOURCE_PREFIX)
             .ok_or_else(|| ErrorData::resource_not_found("not a crgp context resource", None))?;
         let text = model::read_context_file(&self.ctx, rel)
-            .map_err(|e| ErrorData::resource_not_found(e.to_string(), None))?;
+            .map_err(|e| ErrorData::resource_not_found(scrub(&self.ctx, &e.to_string()), None))?;
         Ok(ReadResourceResult::new(vec![
             ResourceContents::text(text, request.uri.clone()).with_mime_type("text/markdown"),
         ])
