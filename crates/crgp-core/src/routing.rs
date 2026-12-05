@@ -9,9 +9,16 @@ use crate::model::rel_string;
 static LINK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[([^\]]*)\]\(([^)\s]+)\)").expect("link pattern"));
 static PLAIN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[\s`,(])([A-Za-z0-9_][A-Za-z0-9_./-]*\.md)(?:$|[\s`,).;:])")
-        .expect("plain path pattern")
+    Regex::new(r"^[A-Za-z0-9_][A-Za-z0-9_./-]*\.md$").expect("plain path pattern")
 });
+
+fn plain_paths(cell: &str) -> Vec<&str> {
+    cell.split(|c: char| c.is_whitespace() || matches!(c, '`' | ',' | '(' | ')' | ';' | ':'))
+        .map(|t| t.trim_end_matches('.'))
+        .filter(|t| PLAIN.is_match(t))
+        .collect()
+}
+
 static SCHEME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z]+:").expect("scheme"));
 static SEPARATOR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*:?-+:?\s*$").expect("separator cell"));
@@ -125,8 +132,8 @@ pub fn parse(ctx: &Context, index: &str, is_file: &dyn Fn(&str) -> bool) -> Rout
                 }
                 if n > 0 {
                     let stripped = LINK.replace_all(cell, " ");
-                    for cap in PLAIN.captures_iter(&stripped) {
-                        add(resolve(&index_dir, &cap[1]));
+                    for path in plain_paths(&stripped) {
+                        add(resolve(&index_dir, path));
                     }
                 }
             }
@@ -171,6 +178,25 @@ mod tests {
         assert_eq!(r.rows[2].label(), "ops/secrets.md + ops/servers.md");
         assert_eq!(r.rows[2].task, "Secrets");
         assert!(r.routes("ops/servers.md"));
+    }
+
+    #[test]
+    fn every_plain_path_in_a_cell_is_found() {
+        let all = files(&["ops/a.md", "ops/b.md", "ops/c.md"]);
+        for cell in [
+            "ops/a.md ops/b.md ops/c.md",
+            "ops/a.md,ops/b.md,ops/c.md",
+            "ops/a.md, then ops/b.md; ops/c.md.",
+            "`ops/a.md`,`ops/b.md` (ops/c.md)",
+        ] {
+            let index = format!("| Task | Open |\n|---|---|\n| X | {cell} |\n");
+            let r = parse(&ctx(), &index, &all);
+            assert_eq!(
+                r.rows[0].files,
+                vec!["ops/a.md", "ops/b.md", "ops/c.md"],
+                "{cell}"
+            );
+        }
     }
 
     #[test]

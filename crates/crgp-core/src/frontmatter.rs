@@ -2,8 +2,6 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::text::split_lines;
-
 pub type Fields = BTreeMap<String, Value>;
 
 fn block(text: &str) -> Option<(&str, &str)> {
@@ -20,8 +18,13 @@ pub fn parse(text: &str) -> Result<(Fields, &str), String> {
     }
     let (head, body) = block(text).ok_or_else(|| "frontmatter block not closed".to_string())?;
     let mut fields = Fields::new();
-    for (i, line) in split_lines(head).into_iter().enumerate() {
+    for (i, line) in block_lines(head).into_iter().enumerate() {
         let n = i + 2;
+        if line.ends_with('\r') {
+            return Err(format!(
+                "line {n}: a carriage return before the line feed is not allowed in frontmatter"
+            ));
+        }
         let (key, raw) = match line.split_once(": ") {
             Some((key, raw)) if is_key(key) => (key, raw),
             _ => return Err(format!("line {n}: expected 'key: <json value>'")),
@@ -41,7 +44,8 @@ pub fn parse_lenient(text: &str) -> (Fields, &str) {
         return (Fields::new(), text);
     };
     let mut fields = Fields::new();
-    for line in split_lines(head) {
+    for line in block_lines(head) {
+        let line = line.trim_end_matches('\r');
         match line.split_once(": ") {
             Some((key, raw)) => {
                 let value = serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.into()));
@@ -53,6 +57,13 @@ pub fn parse_lenient(text: &str) -> (Fields, &str) {
         }
     }
     (fields, body)
+}
+
+fn block_lines(head: &str) -> Vec<&str> {
+    if head.is_empty() {
+        return Vec::new();
+    }
+    head.split('\n').collect()
 }
 
 fn is_key(key: &str) -> bool {
@@ -119,6 +130,21 @@ mod tests {
             parse("---\ntitle: \"a\"\ntitle: \"b\"\n---\n").unwrap_err(),
             "line 3: duplicate key title"
         );
+    }
+
+    #[test]
+    fn only_line_feed_ends_a_frontmatter_line() {
+        let crlf = "---\ntitle: \"x\"\r\nkind: \"topic\"\n---\nbody";
+        assert!(parse(crlf).unwrap_err().contains("carriage return"));
+        let separated = "---\ntitle: \"x\"\u{2028}kind: \"topic\"\n---\nbody";
+        assert_eq!(
+            parse(separated).unwrap_err(),
+            "line 2: value for title is not a JSON value"
+        );
+        let inside = "---\ntitle: \"a\u{2028}b\"\nkind: \"topic\"\n---\nbody";
+        let (fields, _) = parse(inside).unwrap();
+        assert_eq!(fields["title"], json!("a\u{2028}b"));
+        assert_eq!(fields["kind"], json!("topic"));
     }
 
     #[test]

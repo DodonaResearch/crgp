@@ -116,7 +116,7 @@ impl Rules {
             project: Regex::new(&format!(r"^{projects}/(?:{SLUG}|README)\.md$"))
                 .expect("project rule"),
             archive: Regex::new(&format!(
-                r"^{archive}/[a-z0-9-]*\d{{4}}-\d{{2}}-\d{{2}}[a-z0-9-]*\.md$"
+                r"^{archive}/[a-z0-9-]*[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}[a-z0-9-]*\.md$"
             ))
             .expect("archive rule"),
         }
@@ -207,6 +207,9 @@ pub fn check_snapshot(
     }
     for rel in &snap.missing {
         errors.push(format!("{rel}: missing"));
+    }
+    for name in &snap.root_conflicts {
+        errors.push(format!("{name}: unresolved distribution conflict copy"));
     }
 
     let banned = ctx.banned_chars();
@@ -337,7 +340,9 @@ pub fn check_snapshot(
     let mut linked: BTreeSet<String> = BTreeSet::new();
     for (rel, text) in &files {
         for target in links(text) {
-            if let Some(dest) = link_target(rel, target) {
+            if let Some(dest) = link_target(rel, target)
+                && dest != *rel
+            {
                 linked.insert(dest);
             }
         }
@@ -584,6 +589,11 @@ mod tests {
         write(dir.path(), "ops/Bad_Name.md", &topic("bad", "2026-12-01"));
         write(dir.path(), "ops/notes.txt", "x");
         write(dir.path(), "ops/archive/undated.md", "x");
+        write(
+            dir.path(),
+            "ops/archive/\u{0663}\u{0663}\u{0663}\u{0663}-01-01-arabic.md",
+            "x",
+        );
         let report = run(dir.path());
         assert!(has(
             &report.errors,
@@ -597,6 +607,10 @@ mod tests {
             &report.errors,
             "ops/archive/undated.md: name breaks the archive naming rule"
         ));
+        assert!(has(
+            &report.errors,
+            "-01-01-arabic.md: name breaks the archive naming rule"
+        ));
     }
 
     #[test]
@@ -605,6 +619,32 @@ mod tests {
         write(dir.path(), "ops/deploy.md.conflict-node-2026-12-01", "x");
         let report = run(dir.path());
         assert!(has(&report.errors, "unresolved distribution conflict copy"));
+    }
+
+    #[test]
+    fn conflict_copies_beside_the_index_are_errors() {
+        let dir = fixture();
+        write(dir.path(), "OPERATIONS.md.conflict-laptop-2026-12-05", "x");
+        let report = run(dir.path());
+        assert!(has(
+            &report.errors,
+            "OPERATIONS.md.conflict-laptop-2026-12-05: unresolved distribution conflict copy"
+        ));
+    }
+
+    #[test]
+    fn an_archive_record_that_links_only_to_itself_is_unlinked() {
+        let dir = fixture();
+        write(
+            dir.path(),
+            "ops/archive/2026-02-02-self.md",
+            "---\ntitle: \"Self\"\nkind: \"archive\"\npurpose: \"Self.\"\nlast_verified: \"2026-02-02\"\n---\n\n[me](2026-02-02-self.md)\n",
+        );
+        let report = run(dir.path());
+        assert!(has(
+            &report.errors,
+            "ops/archive/2026-02-02-self.md: archive record that no context file links to"
+        ));
     }
 
     #[test]
