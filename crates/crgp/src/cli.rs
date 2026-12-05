@@ -428,8 +428,8 @@ fn run_review(ctx: &Context, action: Review) -> Result<ExitCode> {
         for id in &done.restored {
             println!("Restored the files {id} had touched from its backups; it stays proposed.");
         }
-        for id in &done.finished {
-            println!("Finished recording {id} as applied.");
+        for (id, decision) in &done.finished {
+            println!("Finished recording {id} as {}.", decision.as_str());
         }
         for id in &done.discarded {
             println!("Discarded the staged files of {id}; nothing had been changed.");
