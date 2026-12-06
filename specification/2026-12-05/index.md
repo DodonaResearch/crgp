@@ -6,8 +6,8 @@ The Context Routing Governance Protocol (CRGP) is an open protocol for the conte
 that AI agents work from: the rules, facts and conventions an organisation wants every
 agent to follow. CRGP defines how that context is laid out as plain files, how each task
 is routed to the few files it needs, how every agent host is given the same
-instructions, and how every change to the context is proposed by anyone and applied
-only by an accountable person. This specification defines the authoritative
+instructions, and how every change to the context is proposed by any participant and
+applied only by a steward. This specification defines the authoritative
 requirements for contexts, for the implementations that read and change them, and for
 the agent interface through which models reach them.
 
@@ -19,7 +19,7 @@ it.
 
 ## Overview
 
-CRGP provides a standard way for an organisation to:
+A conforming context lets an organisation:
 
 * give every agent the same rules, facts and conventions, whichever model or host it
   runs on;
