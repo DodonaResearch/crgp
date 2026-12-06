@@ -15,9 +15,11 @@ trust boundary, what the MCP server can and cannot do, and the limits of what
 | **Wrong facts that spread** | An agent records a mistaken procedure, and every later session follows it | Every change is reviewed; every file carries a verification date; the audit surfaces stale files |
 | **Secret leakage** | A credential is pasted into a topic file and then read by every agent and copied to every machine | `crgp check` refuses lines that look like credentials; proposals that add one are flagged |
 | **Path escape** | A tool call asks for `../../.ssh/id_ed25519`, or a symbolic link in the context points outside it | Every path is validated and every file is opened beneath a pinned folder handle without following links |
-| **Terminal manipulation** | A proposal summary contains escape sequences that rewrite what the steward sees | Every piece of proposal text is printed with control and bidirectional formatting characters escaped |
+| **Terminal manipulation and hidden text** | A proposal summary contains escape sequences that rewrite what the steward sees, or a patch hides text behind zero-width or bidirectional characters | Every human-readable output escapes control characters and invisible Unicode; such characters in added lines or decoded frontmatter are flagged, and in paths refused. See [What the steward sees](#what-the-steward-sees) |
+| **Metadata loss** | An apply rewrites a file that carried an access control list or a restrictive label, silently widening who can read it | `crgp` preserves mode, owner, group and SELinux label, and refuses files whose other metadata it would drop. See [File metadata](#file-metadata) |
+| **Resource exhaustion** | A proposer or an MCP client sends huge files, many files, long queries or a flood of requests | Every size, count and queue is bounded. See [Limits](../reference/limits.md) |
 | **Torn writes** | The machine loses power half way through an apply | Changes are staged, journalled and committed by rename; an interrupted apply is rolled back or recovered from verified backups |
-| **Racing writers** | Someone edits a file while a proposal is being applied | Base hashes, a lock and a check of each target immediately before it is replaced; see [Known limits](#known-limits) for what remains |
+| **Racing writers** | Someone edits a file while a proposal is being applied | Base hashes, a lock and a check of each target immediately before every change, in apply, rollback and recovery; see [Known limits](#known-limits) for what remains |
 | **State confusion** | Two contexts configured with the same state folder, or a state folder copied to another machine | The state folder records the identity of its context root, and every decision refuses on a mismatch |
 
 ## The trust boundary
@@ -52,8 +54,13 @@ flowchart TB
   reached by. It may not be, contain or overlap the root, its root files or its
   scope folders; overlap is checked by path and by identity in both
   directions.
-* **External state must be external.** An absolute `state` that reaches into
-  the root, directly or through a link, is refused.
+* **External state must be external.** An absolute `state` is resolved one
+  component at a time from `/`, expanding at most 40 symbolic links, and is
+  refused the moment the walk visits the root or any folder inside it, even if
+  a later link leads back out.
+* **The index and orchestration file are distinct.** A configuration that
+  names the same file for both, by path, by case or through a hard link, is
+  refused.
 
 ## What the MCP server can and cannot do
 
@@ -61,18 +68,91 @@ flowchart TB
 |---|---|
 | List context files as resources and read them | Read anything outside the index, the orchestration file and the three scope folders |
 | Route, search, check and audit | Follow a symbolic link, or read a file with more than one hard link |
-| List proposals | Read the state folder as context |
+| List proposals, with each summary's first line and up to 20 file names | Read the state folder as context |
 | Write a new proposal folder to the state folder | Write, rename or delete any context file |
 | | Apply, reject, sweep or recover a proposal |
+| | Return the context root's or state folder's absolute path, or the proposing host's name |
+| | Work on more than `mcp_concurrency` requests at once, or send a response over `max_response_bytes` |
 
 `read_file` and `resources/read` validate every path before opening it. A
-path that is empty, absolute, names a drive, contains `..`, a backslash or a
-NUL byte, or lies outside the context is refused with a message saying why.
+path that is empty, absolute, names a drive, contains `..`, a backslash, a NUL
+byte, a line break or a control or invisible character, or lies outside the
+context is refused with a message saying why.
 
 `propose_amendment` validates every path the same way, refuses a file that
-would collide by case with an existing one, enforces the size limits, and
-publishes the proposal folder by staging it under a temporary name and
-renaming it into place, so a reviewer never sees a half-written proposal.
+would collide by case with an existing one, enforces the size limits and
+`max_files_per_proposal`, and publishes the proposal folder by staging it
+under a temporary name and renaming it into place, so a reviewer never sees a
+half-written proposal. Neither it nor `crgp propose` runs the stall sweep, so
+a proposer cannot retire anyone else's proposal.
+
+The server bounds its work: one permit per request from a pool of
+`mcp_concurrency`, at most twice that many unanswered requests before it stops
+reading, a cap on response size, and refusal of a request id that is already
+outstanding. The details are in the
+[MCP server reference](../reference/mcp-server.md#limits).
+
+## What the steward sees
+
+Everything a proposal supplies is treated as untrusted when it is shown to the
+steward.
+
+* **Escaping.** Every human-readable output that carries context or proposal
+  text escapes control characters (including terminal escape sequences),
+  every Unicode default-ignorable code point (bidirectional controls,
+  zero-width characters, variation selectors, Hangul fillers, the tag block
+  and the reserved default-ignorable range up to U+E0FFF), the remaining
+  format characters, line and paragraph separators and the blank U+2800, as
+  `\u{...}`. Error messages are escaped the same way.
+* **A fixed frame.** `crgp review show` prints a fixed header naming the
+  proposal, the files it touches and its flags, then the proposer's summary
+  as an indented quote (each line prefixed `  > `, cut at 4,000 characters),
+  then the patch, then `END OF PROPOSAL` and the flags again. A summary cannot
+  pose as part of the header or forge the closing flags.
+* **Flags.** A proposal is flagged `adds control or invisible characters` when
+  an added line contains such a character, and
+  `frontmatter holds control or invisible characters once its JSON is decoded`
+  when a frontmatter value does once its JSON escapes are decoded. An emoji
+  variation selector (U+FE0F) is escaped and flagged like any other.
+* **Paths.** A path containing such a character, or a line break, is refused
+  outright.
+
+## File metadata
+
+A CRGP context is plain Markdown, so `crgp` refuses to replace or restore a
+file that carries metadata it does not reproduce:
+
+* an access control list;
+* any extended attribute other than the file's SELinux label
+  (`security.selinux`) and the macOS `com.apple.provenance` marker;
+* a setuid, setgid or sticky bit.
+
+It also refuses to create or replace a file in a folder with a default access
+control list, which a new file would inherit. On macOS an extended access
+control list is detected with `acl_get_fd_np`; any failure to inspect it,
+other than the documented "no ACL" and end-of-list results, also refuses, and
+any extended ACL on the folder counts as inherited. These checks run in a
+preflight before any backup, staging file or journal is written:
+
+```console
+$ crgp review apply 20261205-2212
+crgp review: ops/hosting.md has extended attributes (user.note); crgp only replaces plain files, and nothing was written
+```
+
+```console
+$ crgp review apply 20261205-2212
+crgp review: ops/hosting.md has a setuid, setgid or sticky bit; crgp only replaces plain files, and nothing was written
+```
+
+A replaced or restored file keeps its original mode, owner, group and SELinux
+label. The staging file stays private to `crgp` while it is written, then
+takes the original owner and group (the apply is refused if that is not
+permitted), mode and label, each verified by reading it back, before it is
+renamed into place. If the label cannot be set or verified, the apply is
+refused and its staging files are removed. On systems without SELinux the
+label is absent and nothing extra happens. A file that an apply creates takes
+the defaults of its folder: the umask for its mode, and the policy's default
+label. Backups are written readable by their owner only.
 
 ## Path containment in detail
 
@@ -81,9 +161,12 @@ renaming it into place, so a reviewer never sees a half-written proposal.
 * A file with more than one hard link is refused, because a hard link can make
   a file outside the context appear inside it.
 * Files must be regular files, valid UTF-8 and within `max_file_bytes`.
-* Before an apply replaces a file, `crgp` checks that the file and the folder
-  holding it are still the ones the proposal was reviewed against, and it
-  never replaces a file that another writer has created in the meantime.
+* Immediately before each staged file is renamed into place, `crgp` checks
+  again that the target's folder, identity, content, mode, owner, group, label
+  and metadata are what the preflight saw, and that the staged copy still has
+  the identity, permissions, label and content it was written with. It never
+  replaces a file that another writer has created in the meantime. A mismatch
+  stops the apply, which rolls back what it had already committed.
 * `crgp init` creates the root and every file through a pinned handle without
   following links, and with `--force` still refuses a destination that is a
   symbolic link or has more than one hard link.
@@ -95,7 +178,7 @@ An apply moves through phases recorded in a journal in the state folder:
 ```mermaid
 stateDiagram-v2
     direction LR
-    [*] --> prepared: backups written, files staged
+    [*] --> prepared: preflight passed, backups written, staging names journalled
     prepared --> committing: journal updated
     committing --> committed: every rename done
     committing --> rolledback: a write failed, rollback worked
@@ -106,19 +189,36 @@ stateDiagram-v2
     recover --> [*]: crgp review recover
 ```
 
-* **Backups first.** Every file an apply will overwrite is copied to a new
+* **Preflight first.** Size limits (as they stand when the apply runs) and
+  file metadata are checked before any backup, staging file or journal is
+  written.
+* **Backups next.** Every file an apply will overwrite is copied to a new
   backup folder, and synced, before anything is staged.
+* **Names before files.** The journal records the name of every staging file
+  before that file is created, so an interruption at any point leaves nothing
+  recovery cannot find.
 * **Stage, then rename.** New content is written to a temporary file beside its
   target and renamed into place, so each file changes atomically.
-* **Roll back on failure.** If a write fails, every change already made is
-  undone, and the journal is removed.
+* **Roll back on failure.** If a write fails, the rollback journals its own
+  staging names, then undoes every change already made, checking each target
+  again before it touches it, and the journal is removed.
 * **Recover when rollback cannot finish.** If the rollback fails, or the
   process dies, the journal stays in the `committing` phase and every further
   decision is refused until `crgp review recover` runs.
 * **Recovery never guesses.** The journal records each file's hash before and
-  after the apply. Recovery restores a file only when it holds one of those two
-  states, checks each backup against its recorded hash before using it, and
-  reports anything else for the steward instead of overwriting it.
+  after the apply, with its mode, owner, group and label. Recovery restores a
+  file only when it holds one of those two states, checks each backup against
+  its recorded hash before using it, and immediately before each restore or
+  removal checks the folder's identity and the target's identity, content,
+  mode, owner, group, label and metadata against what it saw when it planned.
+  For a restore it also checks the folder's inherited ACL and the copy it
+  staged. Anything unexpected is reported for the steward, the file is left as
+  it is and the journal is kept.
+* **What can remain.** Recovery reverses only the journalled changes. Folders
+  created for new files (which `check` ignores while they are empty) and
+  backups, including any written just before an interrupted apply recorded its
+  journal, can remain and are safe to remove by hand. `crgp` never deletes a
+  backup.
 * **The identity travels with the journal.** A journal written for another
   context is refused.
 
@@ -153,10 +253,16 @@ adopting it.
 * **`crgp` does not authenticate stewards.** Anyone who can run
   `crgp review apply` against the state folder is acting as a steward.
   Restrict who can, with filesystem permissions.
-* **No external editing during an apply.** `crgp` serialises its own decisions
-  with a lock and detects edits by other writers, but it cannot make other
-  editors atomic. Do not edit the context, or synchronise it from another
-  machine, while an apply runs.
+* **No external editing during an apply or a recovery.** `crgp` serialises
+  its own decisions with a lock and checks each target immediately before
+  every change, but a change made by another writer in the short interval
+  between that final check and the rename or removal cannot be detected. Do
+  not edit the context, or synchronise it from another machine, while an
+  apply or a recovery runs.
+* **Durable storage.** The guarantees assume a filesystem where a rename
+  within a folder is atomic and `fsync` on files and folders makes them
+  durable. On storage that does not honour `fsync`, a power loss can lose
+  recent changes.
 * **Local filesystems only.** The state folder is locked with `flock`, which
   is advisory, and network filesystems such as NFS can be configured so that
   locks are local to each client. State shared over a network filesystem or a

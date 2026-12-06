@@ -67,7 +67,7 @@ like, and diff it against the live context:
 
 ```console
 $ crgp propose --from ../work --summary "Record the preview environment in ops/deployment.md."
-Proposal 20261205-2210 written to /home/alex/my-context/.crgp/proposals (+1 -0 lines, ops/deployment.md).
+Proposal 20261205-2210 written to /home/user/my-context/.crgp/proposals (+1 -0 lines, ops/deployment.md).
 A steward reviews it with: crgp review show 20261205-2210
 ```
 
@@ -88,11 +88,15 @@ Each proposal is a folder in the state folder, published atomically:
 |---|---|
 | `<id>.patch` | The change as a unified diff |
 | `<id>.json` | The [proposal record](../reference/proposal-record.md): id, date, host, status, summary, files, line counts, flags |
-| `<id>.md` | A readable summary: the summary text, the files, the line counts, the flags and any check errors in the result |
+| `<id>.md` | A readable summary for browsing the state folder: the summary text, the files, the line counts, the flags and any check errors in the result. `crgp review show` prints from the record instead, escaped |
 | `<id>.bases.json` | A SHA-256 hash of every file the patch is based on |
 
 The id is the proposal's date and time to the minute, `YYYYMMDD-HHMM`. If that
 minute is taken, `crgp` uses the next free minute.
+
+A proposal may name at most `max_files_per_proposal` files (1,000 by
+default), and a path holding a control or invisible character or a line
+break is refused outright.
 
 ### Flags
 
@@ -105,7 +109,8 @@ flags for anything the steward should look at:
 | `deletes <files>` | The change removes files |
 | `adds a banned character (U+...)` | An added line contains a character banned in `crgp.toml` |
 | `may contain a secret value: check before applying` | An added line looks like a credential |
-| `adds terminal control characters` | An added line contains control or bidirectional formatting characters |
+| `adds control or invisible characters` | An added line contains a control character, a terminal escape, or an invisible Unicode character such as a zero-width space, a bidirectional control or a variation selector |
+| `frontmatter holds control or invisible characters once its JSON is decoded` | A frontmatter value, once its JSON escapes are decoded, holds such a character or a line break |
 | `another proposal is already waiting for review` | Another proposal is still `proposed` |
 
 A flagged proposal is still published, so the steward sees exactly what was
@@ -113,7 +118,7 @@ attempted:
 
 ```console
 $ crgp propose --from ../work --summary "Add ops/monitoring.md."
-Proposal 20261205-2211 written to /home/alex/my-context/.crgp/proposals (+13 -0 lines, ops/monitoring.md).
+Proposal 20261205-2211 written to /home/user/my-context/.crgp/proposals (+13 -0 lines, ops/monitoring.md).
 flag     fails check with 1 error(s): review will refuse it
 error    ops/monitoring.md: no routing row in OPERATIONS.md
 A steward reviews it with: crgp review show 20261205-2211
@@ -152,12 +157,16 @@ flowchart TD
     S -- no --> X2["Refuse: only a proposed change can be applied"]
     S -- yes --> B{"Every base file unchanged<br/>since the proposal?"}
     B -- no --> X3["Refuse: the patch no longer applies cleanly"]
-    B -- yes --> T{"Patched trial copy<br/>passes crgp check?"}
+    B -- yes --> Z{"Within the current<br/>size limits?"}
+    Z -- no --> X5["Refuse: not applied under the current limits"]
+    Z -- yes --> T{"Patched trial copy<br/>passes crgp check?"}
     T -- no --> X4["Refuse: the patched context fails check"]
-    T -- yes --> K["Back up every file it will touch"]
-    K --> G["Stage every new file beside its target"]
-    G --> W["Write the journal"]
-    W --> C["Commit: rename each staged file into place,<br/>checking each target is still the reviewed one"]
+    T -- yes --> M{"Every target free of<br/>ACLs, xattrs, special bits?"}
+    M -- no --> X6["Refuse: crgp only replaces plain files"]
+    M -- yes --> K["Back up every file it will touch"]
+    K --> W["Write the journal, naming every staging file"]
+    W --> G["Stage every new file beside its target,<br/>with the original mode, owner, group and label"]
+    G --> C["Commit: rename each staged file into place,<br/>checking each target and staged copy again first"]
     C -- "a write fails" --> RB["Roll back every change"]
     C -- ok --> R["Record applied, archive the proposal,<br/>clear the journal"]
 ```
@@ -187,8 +196,10 @@ Proposal 20261205-2212 stalled and no longer applies; marked superseded. Its not
 Proposal 20261205-2213 stalled and no longer applies; marked superseded. Its notes stay open.
 ```
 
-The sweep runs every time `crgp review` or `crgp propose` runs, so a steward
-rarely needs to call it directly. A stalled proposal that still applies cleanly
+The sweep runs at the start of every `crgp review` command except
+`crgp review recover`, so a steward rarely needs to call it directly. It never
+runs from `crgp propose` or the MCP server, so a proposer cannot retire
+anyone else's proposal. A stalled proposal that still applies cleanly
 stays `proposed`: it is late, and the audit says so, but it is still valid.
 
 "Its notes stay open" means the facts the proposal tried to record have not
@@ -258,7 +269,7 @@ session. Run `crgp check` afterwards. Direct edits and proposals mix safely:
 an edit to a file makes any waiting proposal that touches that file refuse to
 apply, so nothing is overwritten unseen.
 
-Do not edit the context while an apply is running. See
+Do not edit the context while an apply or a recovery is running. See
 [Security](../security/security.md#known-limits).
 
 ## Next steps
