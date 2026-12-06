@@ -1,19 +1,38 @@
 # CRGP
 
-The Context Routing Governance Protocol (CRGP) is an open protocol for managing the
-context that AI agents work from: routed to each task, and governed by the people
-responsible for it.
+**Documentation and specification: [dodonaresearch.com/crgp](https://dodonaresearch.com/crgp/)**
 
-This repository holds the specification and `crgp`, its reference implementation. `crgp`
-is one binary with two faces: a command line for people, and an MCP server for agents.
+The Context Routing Governance Protocol (CRGP) is an open protocol for organising,
+sharing and governing the context from which AI agents work. Across a sample of Dodona
+Research's own infrastructure, a typical task requires approximately 95% fewer context
+tokens than loading everything we hold.
+
+* **Fewer tokens per task.** A short routing index sends each task to the few files it
+  needs. In that sample of 53 context files, even the most context-intensive task
+  requires 92% fewer tokens than the full collection. Every route is measured against
+  a token budget, so growth can be seen and managed. (Estimates, at four characters per
+  token.)
+* **One context to manage.** Every agent host reads the same files, so a change is made
+  in one place. Agents propose amendments; a person, the steward, applies or rejects
+  them, and every apply is checked, backed up and recorded.
+* **Only files and folders.** A context is plain Markdown on an ordinary filesystem. It
+  needs no database, hosted service or account, fits in a Git repository and opens in
+  any editor.
+
+This repository holds the specification and `crgp`, its reference implementation: one
+binary with a command line for people and an MCP server for agents.
 
 ## Documentation
 
-The documentation starts at [`docs/README.md`](docs/README.md), and the specification
-at [`specification/2026-12-05/index.md`](specification/2026-12-05/index.md).
+The documentation and specification are published at
+[dodonaresearch.com/crgp](https://dodonaresearch.com/crgp/), with the
+[quickstart](https://dodonaresearch.com/crgp/docs/get-started/quickstart.html) and
+[What is CRGP?](https://dodonaresearch.com/crgp/docs/get-started/what-is-crgp.html) as
+good places to start. Their sources are in this repository:
 
 | Path | What it is |
 |---|---|
+| `docs/` | The documentation, starting at `README.md` |
 | `specification/2026-12-05/` | The specification, starting at `index.md` |
 | `schema/2026-12-05/proposal.schema.json` | JSON Schema for proposal records |
 | `schema/proposal.schema.json` | The schema version this implementation validates against |
