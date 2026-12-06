@@ -419,12 +419,10 @@ steward to review. It never applies the change.
   "proposal": {
     "id": "20261205-2212",
     "date": "2026-12-05T22:12:38+00:00",
-    "host": "tablewise-laptop-04",
     "status": "proposed",
     "summary": "Add the preview environment to the environments table in ops/deployment.md. Nothing removed.",
     "files": ["ops/deployment.md"],
     "patch": "20261205-2212.patch",
-    "covers_until": 0.0,
     "added_lines": 1,
     "removed_lines": 0,
     "flags": []

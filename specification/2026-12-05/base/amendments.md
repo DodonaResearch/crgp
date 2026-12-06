@@ -313,9 +313,8 @@ Private agent memory is visible to one host only. A durable rule, decision or fa
 there **SHOULD** be proposed for the shared context, and the memory entry **SHOULD** then
 point to its shared copy.
 
-**Non-normative.** `crgp` does not capture. It starts at the proposal, writes
-`covers_until` as `0.0`, meaning that no captured note was considered, and writes neither
-`notes` nor `drift`.
+**Non-normative.** `crgp` does not capture. It starts at the proposal and writes none of
+`covers_until`, `notes` and `drift`.
 
 ## Direct edits
 
