@@ -112,7 +112,7 @@ flowchart TD
      captured group.
    * Plain paths are found in the cell's text after each link match has been replaced
      by a single space. A plain path is a match of
-     `(?<=^|[\s`,(])[A-Za-z0-9_][A-Za-z0-9_./-]*\.md(?=$|[\s`,).;:])`, where `\s` is any
+     `` (?<=^|[\s`,(])[A-Za-z0-9_][A-Za-z0-9_./-]*\.md(?=$|[\s`,).;:]) ``, where `\s` is any
      character with the Unicode White_Space property. Matches are found left to right,
      each starting where the previous one ended; the characters before and after a match
      are not part of it, so two plain paths may share the character between them.
