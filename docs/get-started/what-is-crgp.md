@@ -1,20 +1,43 @@
 # What is CRGP?
 
-The Context Routing Governance Protocol (CRGP) is an open protocol for the
-instructions and facts that AI agents work from. It gives every agent, on every
-host, the same rules; it sends each task to the few files that task needs; and
-it lets agents propose changes to that context while a person decides which
-changes are made.
+CRGP, the Context Routing Governance Protocol, is an open protocol for the
+instructions and facts that AI agents work from. It keeps that context as
+plain Markdown files in a folder and adds two disciplines: each task is routed
+to the few files it needs, and every change is proposed, reviewed by a person
+and recorded.
+
+Three things follow.
+
+**Tasks cost fewer tokens.** An agent reads a short index, then the one or two
+files its task needs. In the example context, a rollback reads two files:
+
+```console
+$ crgp route "roll back last night's release"
+Read OPERATIONS.md (742 tokens), then:
+    9      405 tokens  ops/deployment.md  Deploying, releasing or rolling back any service
+Load: index plus the top file 1,147 tokens; index plus all 1 shown 1,147 tokens; budget 8,000.
+```
+
+The hosting, monitoring and secrets files stay unopened. Token counts are
+estimates, and every routing row is measured against a budget, so growth shows
+up as a warning before it becomes a habit.
+
+**The context is easier to manage.** There is one shared source, and every
+agent host reads it, so a correction is made once. Agents propose changes as
+patches with plain-language summaries, and a person, the steward, applies or
+rejects each one. Every apply is checked, backed up and recorded. An audit
+reports which files are stale, which routes are over budget and which
+proposals are waiting.
+
+**It is only files.** A context is ordinary Markdown on an ordinary
+filesystem. It needs no database, no hosted service and no account. Any model
+can read it, any host can load it and any editor can change it. The
+specification is open under CC BY 4.0, and the context remains a readable set
+of documents without any tool at all.
 
 `crgp` is the reference implementation: one binary with a command line for
-people and an MCP server for agents.
-
-```sh
-crgp init my-context
-cd my-context
-crgp check
-crgp route "roll back a failed release"
-```
+people and an MCP server for agents. The server runs locally, started by the
+agent host.
 
 ## The problem
 
@@ -43,8 +66,8 @@ between agents and cannot be trusted to hold the rules that matter.
 CRGP treats context as a small codebase of its own, with two disciplines.
 
 **Route, don't load.** Context is split into short topic files, each holding
-the facts for one subject. A routing index, short enough to read in every
-session, says which files serve which kind of task. An agent reads the index,
+the facts for one subject. A routing index, short enough to read at the start
+of any routed task, says which files serve which kind of task. An agent reads the index,
 opens the one or two files its task needs and leaves the rest alone.
 
 **Govern changes.** Agents learn things while they work, and the context should
@@ -82,10 +105,6 @@ flowchart LR
 * **The same rules everywhere.** One `AGENTS.md` per repository, imported by
   every host's own file name, and one set of root rules per host stating the
   same things. See [Hosts](../about/hosts.md).
-* **Small task loads.** A typical task reads the index and one topic file:
-  hundreds or a few thousand tokens instead of the whole history. `crgp route`
-  shows the load before an agent reads anything. See
-  [Routing](../about/routing.md).
 * **Context that stays true.** Every topic file carries a `last_verified` date.
   `crgp audit` shows what is stale, what is over budget and what is waiting
   for review. See [Audit](../about/audit.md).
@@ -93,8 +112,6 @@ flowchart LR
   apply refuses if the files changed since the proposal was made, refuses if the
   result fails `crgp check`, backs up every file it touches and rolls back on
   failure. See [Amendments](../about/amendments.md).
-* **Files you own.** A context is ordinary Markdown in a folder. Any model can
-  read it, any host can load it and any editor can change it.
 
 ## Who it is for
 

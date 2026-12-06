@@ -340,7 +340,9 @@ const quickstartMatch = docsHome.source.match(/```sh\n([\s\S]*?)\n```/);
 const quickstart = renderMarkdown("```sh\n" + (quickstartMatch ? quickstartMatch[1] : "crgp check") + "\n```\n").html;
 const summary =
   "CRGP is an open protocol for the context AI agents work from: the rules, facts and conventions they follow. " +
-  "It routes each task to the few files it needs, gives every agent host the same instructions, and governs every change through proposals a person approves.";
+  "A context is plain Markdown in folders, with no database, hosted service or account. " +
+  "A routing index sends each task to the few files it needs; in the worked example, a rollback loads an estimated 1,147 tokens against a budget of 8,000. " +
+  "Every agent host reads the same files, and every change is a proposal that a person reviews and applies.";
 const landingBody = fill(landing, { root: "", version: escapeHtml(version), summary: escapeHtml(summary), quickstart }, "landing.html");
 outputs.set(
   "index.html",

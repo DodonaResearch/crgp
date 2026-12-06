@@ -1,11 +1,29 @@
 # CRGP documentation
 
 The Context Routing Governance Protocol (CRGP) is an open protocol for the
-context AI agents work from: the rules, facts and conventions they follow.
-CRGP routes each task to the few files it needs, gives every agent host the
-same instructions, and governs every change through proposals a person
-approves. `crgp` is its reference implementation: one binary with a command
-line for people and an MCP server for agents.
+context AI agents work from: the rules, facts and conventions they follow. A
+context is a folder of plain Markdown files. A short routing index sends each
+task to the few files it needs, every agent host reads the same text, and
+agents propose changes that a person reviews and applies. `crgp` is the
+reference implementation: one binary with a command line for people and an MCP
+server for agents.
+
+* **Fewer tokens per task.** An agent reads the index and the files its task
+  needs. In the example context, a rollback loads the index and one topic
+  file: an estimated 1,147 tokens against a budget of 8,000. The load depends
+  on those files alone, however large the rest of the context grows.
+  `crgp route` reports it before anything is read, and `crgp check` warns when
+  a route goes over budget.
+* **One context to manage.** Every host reads the same files, so there is one
+  copy to keep current. Every change is a proposal with a patch and a summary.
+  A steward applies or rejects it, and each apply is checked, backed up and
+  recorded. `crgp audit` reports what is stale, what is over budget and what
+  is waiting for a decision.
+* **Only files and folders.** A context needs no database, no hosted service
+  and no account. It lives on an ordinary filesystem, fits in a git repository
+  and opens in any editor. The MCP server is a local process that the agent
+  host starts. Stop using `crgp` and the context is still a readable set of
+  documents.
 
 ```sh
 cargo install --locked --git https://github.com/DodonaResearch/crgp crgp

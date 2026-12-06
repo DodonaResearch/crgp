@@ -240,7 +240,7 @@ guarantee, and it is deliberate:
 
 Agents still do most of the work. They notice what changed, find the right
 file, write the patch and the summary, and prune. The steward reads and
-decides, usually in under a minute.
+decides.
 
 ## Enforcement
 

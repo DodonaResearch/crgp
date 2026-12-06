@@ -9,8 +9,8 @@ is one binary with two faces: a command line for people, and an MCP server for a
 
 ## Documentation
 
-Fuller documentation will live in this repository's `docs/` folder, starting at
-`docs/README.md`. Until then, this README and the specification are the reference.
+The documentation starts at [`docs/README.md`](docs/README.md), and the specification
+at [`specification/2026-12-05/index.md`](specification/2026-12-05/index.md).
 
 | Path | What it is |
 |---|---|

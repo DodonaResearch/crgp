@@ -2,7 +2,7 @@
 
 Most teams arrive with one large instruction file: a `CLAUDE.md` or
 `AGENTS.md` that started small and now holds everything. This guide turns it
-into a CRGP context in an afternoon: sort its contents into layers, write the
+into a CRGP context: sort its contents into layers, write the
 topic files and the index, check, audit and switch over.
 
 ## What you start with
