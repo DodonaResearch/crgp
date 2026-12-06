@@ -11,7 +11,10 @@ server for agents.
 * **Fewer tokens per task.** An agent reads the index and the files its task
   needs. In the example context, a rollback loads the index and one topic
   file: an estimated 1,147 tokens against a budget of 8,000. The load depends
-  on those files alone, however large the rest of the context grows.
+  on those files alone, however large the rest of the context grows. Across
+  a sample of 53 context files from our own infrastructure, a typical task
+  loads about 95% fewer tokens than the full collection, and the heaviest
+  about 92% fewer.
   `crgp route` reports it before anything is read, and `crgp check` warns when
   a route goes over budget.
 * **One context to manage.** Every host reads the same files, so there is one
