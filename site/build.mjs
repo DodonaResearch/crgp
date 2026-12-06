@@ -305,7 +305,7 @@ for (const page of pages.values()) {
     "          <h1" + titleId + ">" + titleHtml + "</h1>\n        </header>\n" +
     '        <div class="prose">\n' + result.html + "        </div>\n        " + pagerHtml(page) + "\n      </article>";
   const toc = tocHtml(page);
-  const fullTitle = page.title + " | CRGP " + tab.label;
+  const fullTitle = page.title + (page.parent ? " (example, " + page.navTitle + ")" : "") + " | CRGP " + tab.label;
   const description = truncate(result.description || page.title + ", part of the CRGP " + tab.label.toLowerCase() + ".", 160);
   const classes = ["tab-" + tab.key];
   if (!toc) classes.push("no-toc");
