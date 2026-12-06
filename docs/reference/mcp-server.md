@@ -1,12 +1,15 @@
 # MCP server reference
 
 `crgp serve` runs a Model Context Protocol server over stdio. It offers every
-context file as a resource, seven tools and two prompts. Every tool reads the
-context through the same scoped snapshot as the command line; one tool writes
-proposals; none changes the context.
+context file as a resource, seven tools and two prompts. `search`, `route`,
+`check`, `audit`, resource listing and `propose_amendment` read the context
+through one scoped snapshot, as the command line does; `read_file` and
+resource reads open a single file through the same guarded opener. None of
+them follows a symbolic link or reads the state folder as context. One tool
+writes proposals; none changes the context.
 
 ```sh
-crgp serve --root /home/alex/contexts/tablewise
+crgp serve --root /home/user/contexts/tablewise
 ```
 
 Configuration for each host is in [Connect agents](../guides/connect-agents.md).
@@ -73,7 +76,11 @@ the context returns a "resource not found" error.
 
 Every tool returns its result as text content. Tools that return data return
 pretty-printed JSON. A tool that fails returns `isError: true` with the reason
-as text.
+as text. Errors given to an agent name files by their context-relative paths:
+the context root and the state folder never appear as absolute paths, and
+are written `<context root>` and `<state folder>` where a message would
+otherwise name them. The proposing machine's host name is not returned
+either.
 
 The input schemas below are as `tools/list` returns them, with the
 `"$schema"` key left out and, for `propose_amendment`, the `FileReplacement`
@@ -129,11 +136,14 @@ Returns the same plan as `crgp route --json`:
   ],
   "total_tokens": 973,
   "budget": 10000,
-  "over_budget": false
+  "over_budget": false,
+  "truncated": false
 }
 ```
 
-Field meanings are in the [CLI reference](cli.md#crgp-route).
+Field meanings are in the [CLI reference](cli.md#crgp-route). At most
+`max_route_results` files (20 by default) are returned, whatever `limit` asks
+for, and `truncated` says when more matched. A task over 1 KiB is refused.
 
 ### search
 
@@ -170,13 +180,20 @@ and headings.
 ```
 
 ```json
-[
-  {
-    "path": "ops/deployment.md",
-    "heading": "Rolling back"
-  }
-]
+{
+  "hits": [
+    {
+      "path": "ops/deployment.md",
+      "heading": "Rolling back"
+    }
+  ],
+  "truncated": false
+}
 ```
+
+`heading` is `null` for a frontmatter match. At most `max_search_results` hits
+(200 by default) are returned, and `truncated` is `true` when more matched. A
+query over 1 KiB is refused.
 
 ### read_file
 
@@ -204,9 +221,11 @@ Returns the file's text. Paths outside the context are refused:
 | `../secrets.txt` | `path "../secrets.txt" contains '..'; traversal is not allowed` |
 | `/etc/passwd` | `path "/etc/passwd" is absolute; give a path relative to the context root` |
 | `crgp.toml` | `path "crgp.toml" is not a context file (the index, the orchestration file, or a file under ops, ops/projects or ops/archive)` |
+| `ops/a\u200b.md` (with a zero-width space) | `path "ops/a\u{200b}.md" contains a forbidden character` |
 
 Symbolic links, files with more than one hard link, files over
-`max_file_bytes` and anything inside the state folder are refused too.
+`max_file_bytes` and anything inside the state folder are refused too, as is a
+path holding a control or invisible character or a line break.
 
 ### check
 
@@ -262,24 +281,36 @@ Lists the amendment proposals and their states. Read only.
 ```
 
 ```json
-[
-  {
-    "id": "20261205-2210",
-    "status": "applied",
-    "date": "2026-12-05T22:10:31+00:00",
-    "decided": "2026-12-05T22:10:41+00:00",
-    "summary": "Record the preview environment in ops/deployment.md.",
-    "files": [
-      "ops/deployment.md"
-    ],
-    "added_lines": 1,
-    "removed_lines": 0,
-    "flags": []
-  }
-]
+{
+  "proposals": [
+    {
+      "added_lines": 1,
+      "date": "2026-12-05T22:10:31+00:00",
+      "decided": "2026-12-05T22:10:41+00:00",
+      "files": [
+        "ops/deployment.md"
+      ],
+      "files_total": 1,
+      "flags": [],
+      "id": "20261205-2210",
+      "removed_lines": 0,
+      "status": "applied",
+      "summary": "Record the preview environment in ops/deployment.md."
+    }
+  ],
+  "unreadable": []
+}
 ```
 
-`decided` is `null` for a waiting proposal.
+| Field | Meaning |
+|---|---|
+| `proposals[].summary` | The first line of the summary, cut at 200 characters |
+| `proposals[].files` | At most the first 20 files the proposal touches |
+| `proposals[].files_total` | How many files it touches in all |
+| `proposals[].decided` | When it was decided, or `null` for a waiting proposal |
+| `unreadable` | Each proposal record that cannot be read, with its `id` and the `problem`, such as `<state folder>/proposals/20261205-2215: EOF while parsing an object at line 2 column 0` |
+
+The host name of the proposing machine is left out.
 
 ### propose_amendment
 
@@ -331,13 +362,11 @@ cause, and the next step:
   "next_step": "A steward reviews it with: crgp review show 20261205-2212",
   "proposal": {
     "added_lines": 1,
-    "covers_until": 0.0,
     "date": "2026-12-05T22:12:38+00:00",
     "files": [
       "ops/deployment.md"
     ],
     "flags": [],
-    "host": "laptop",
     "id": "20261205-2212",
     "patch": "20261205-2212.patch",
     "removed_lines": 0,
@@ -347,11 +376,17 @@ cause, and the next step:
 }
 ```
 
+The record is the [proposal record](proposal-record.md) without its `host`
+field, which stays in the state folder for the steward.
+
 A proposal whose result fails the check is still written, flagged, with the
 errors in `check_errors`, so the agent can correct it and propose again. The
 tool fails with `isError: true` when `files` is empty, a path is given twice,
-a path is outside the context, nothing would change, a size limit is exceeded
-or too many proposals are already waiting.
+a path is outside the context or holds a control or invisible character,
+nothing would change, a size limit is exceeded, the proposal names more than
+`max_files_per_proposal` files (checked before any other work) or too many
+proposals are already waiting. Writing a proposal never sweeps or retires
+another one.
 
 ## Prompts
 
@@ -401,6 +436,43 @@ Only remove what the evidence shows is stale or duplicated; if you are unsure, l
 ```
 
 Folder and file names in both prompts follow `crgp.toml`.
+
+## Limits
+
+The server bounds its own work, so a client cannot make it queue requests or
+responses without limit:
+
+* **Work.** Each request takes one permit from a pool of `mcp_concurrency`
+  (2 by default, at most 64) before it does any work. The work of `search`,
+  `route`, `check`, `audit` and `propose_amendment` runs off the asynchronous
+  executor while it holds its permit.
+* **Unanswered requests.** The stdio transport admits at most twice
+  `mcp_concurrency` requests that have not yet had their response written.
+  Once that many are outstanding it stops reading new requests until a
+  response has been written to standard output, so a client that reads
+  slowly holds back only its own requests.
+* **Cancellation.** A request keeps its place until its handler has finished
+  and its response has been written or, if the client cancelled it,
+  discarded. A request cancelled while waiting for a work permit stops
+  waiting as soon as the transport reads the cancellation, which it does
+  when it has a free slot.
+* **Response size.** A response larger than `max_response_bytes` (8 MiB by
+  default) is replaced by an error:
+  `the response would be N bytes, over limits.max_response_bytes (M)`.
+* **Request ids.** A request whose id matches one that is still outstanding
+  is refused with a JSON-RPC error,
+  `request id ID is already in use by an outstanding request`, and the first
+  request keeps its place.
+* **Queries and results.** Search and route queries may be at most 1 KiB.
+  `search` returns at most `max_search_results` hits and `route` at most
+  `max_route_results` files, each saying when results were cut short.
+* **Context and proposals.** Every snapshot is bounded by `max_context_bytes`
+  and every file by `max_file_bytes`. A diff whose old and new line counts
+  multiply to more than 4,000,000 is written as one hunk that replaces the
+  whole file, so no proposal can keep the diff running for long.
+
+The residual is small and fixed: the MCP library still creates one task per
+admitted request. Every limit is listed in [Limits](limits.md).
 
 ## The governance boundary
 

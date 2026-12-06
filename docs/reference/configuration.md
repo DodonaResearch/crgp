@@ -22,6 +22,12 @@ max_file_bytes = 1048576
 max_amendment_bytes = 4194304
 max_files = 10000
 max_waiting_proposals = 20
+max_context_bytes = 67108864
+max_search_results = 200
+max_route_results = 20
+mcp_concurrency = 2
+max_response_bytes = 8388608
+max_files_per_proposal = 1000
 
 [text]
 banned_chars = []
@@ -31,11 +37,11 @@ Unknown keys are an error, so a typo never passes silently:
 
 ```console
 $ crgp check
-crgp: configuration: TOML parse error at line 22, column 1
+crgp: configuration: TOML parse error at line 24, column 1
    |
-22 | banned_chars = ["U+2014"]
+24 | banned_chars = ["U+2014"]
    | ^^^^^^^^^^^^
-unknown field `banned_chars`, expected one of `index_lines`, `task_load_tokens`, `freshness_days`, `chars_per_token`, `stall_days`, `max_file_bytes`, `max_amendment_bytes`, `max_files`, `max_waiting_proposals`
+unknown field `banned_chars`, expected one of `index_lines`, `task_load_tokens`, `freshness_days`, `chars_per_token`, `stall_days`, `max_file_bytes`, `max_amendment_bytes`, `max_files`, `max_waiting_proposals`, `max_context_bytes`, `max_search_results`, `max_route_results`, `mcp_concurrency`, `max_response_bytes`, `max_files_per_proposal`
 ```
 
 Here `banned_chars` was written under `[limits]` instead of `[text]`. Every
@@ -67,6 +73,15 @@ $ crgp check
 crgp: configuration: topics must not contain empty, '.' or '..' parts: ../ops
 ```
 
+The index and the orchestration file must be different files. A
+configuration that names the same file twice, whether by the same path, by
+paths that differ only in case, or through a hard link, is refused:
+
+```console
+$ crgp check
+crgp: configuration: index and orchestration both name OPERATIONS.md; give each its own file
+```
+
 ### state
 
 The state folder holds proposals, backups, the apply journal, the archive of
@@ -79,13 +94,15 @@ decided proposals, the lock and the context's identity. Its layout is in the
   not be, contain or overlap the index, the orchestration file or the topics,
   projects or archive folders.
 * **absolute**, or starting with `~`, such as `"~/.local/state/crgp/tablewise"`:
-  a folder outside the context. It must lie genuinely outside: if it, or any
-  link along it, reaches into the root, `crgp` refuses it and asks for a
+  a folder outside the context. It must lie genuinely outside. `crgp`
+  resolves it one component at a time from `/`, expanding at most 40
+  symbolic links, and refuses it the moment the walk visits the root or any
+  folder inside it, even if a later link leads back out. It then asks for a
   relative path instead:
 
 ```console
 $ crgp check
-crgp: configuration: state /home/alex/my-context/inner lies inside the context root; write it relative to the context root instead, such as ".crgp"
+crgp: configuration: state /home/user/my-context/inner lies inside the context root; write it relative to the context root instead, such as ".crgp"
 ```
 
 Overlap is checked by path and, in both directions, by the device and inode
@@ -93,8 +110,10 @@ numbers of every existing folder, so aliases on case-insensitive volumes are
 caught too. The state folder must sit on a local filesystem; see
 [Multiple machines](../guides/multiple-machines.md#the-local-filesystem-requirement).
 
-An external state folder is opened once, together with the context, and used
-through that handle for the rest of the command.
+An external state folder that already exists when the context is opened is
+opened once, together with the context, and used through that handle for the
+rest of the command. One that does not exist yet is created and opened on
+first use, then kept.
 
 ## [limits]
 
@@ -105,10 +124,22 @@ through that handle for the rest of the command.
 | `freshness_days` | integer | `90` | 0 to 36,500 | Days after `last_verified` before a standing file is stale |
 | `chars_per_token` | integer | `4` | 1 or more | Characters counted as one token when estimating load |
 | `stall_days` | integer | `3` | 0 to 36,500 | Days a proposal may wait before it counts as stalled |
-| `max_file_bytes` | integer | `1048576` | 1 or more | The largest file `crgp` reads or proposes (1 MiB) |
+| `max_file_bytes` | integer | `1048576` | 1 or more | The largest context file `crgp` reads or proposes (1 MiB) |
 | `max_amendment_bytes` | integer | `4194304` | 1 or more | The largest total size of the files in one proposal (4 MiB) |
-| `max_files` | integer | `10000` | 1 or more | The most files a context may hold |
+| `max_files` | integer | `10000` | 1 or more | The most files the topics, projects and archive folders may hold |
 | `max_waiting_proposals` | integer | `20` | 1 or more | The most proposals that may wait at once |
+| `max_context_bytes` | integer | `67108864` | 1 or more | The most bytes read into one snapshot of the context (64 MiB) |
+| `max_search_results` | integer | `200` | 1 or more | The most hits `search` returns |
+| `max_route_results` | integer | `20` | 1 or more | The most files `route` returns, whatever `--limit` asks for |
+| `mcp_concurrency` | integer | `2` | 1 to 64 | How many MCP requests the server works on at once |
+| `max_response_bytes` | integer | `8388608` | 1 or more | The largest MCP response the server sends (8 MiB) |
+| `max_files_per_proposal` | integer | `1000` | 1 or more | The most files one proposal may name |
+
+`max_files` and `max_context_bytes` apply to the result of an apply as well
+as to the live context, so an amendment that would cross either limit is
+refused before anything is written. An apply also checks each changed file
+against the `max_file_bytes` and `max_amendment_bytes` in force when it runs,
+so lowering a limit holds back proposals written under the old one.
 
 A value outside its range is an error:
 
@@ -120,6 +151,11 @@ crgp: configuration: limits.chars_per_token must be at least 1
 ```console
 $ crgp check
 crgp: configuration: limits.stall_days must be between 0 and 36500
+```
+
+```console
+$ crgp check
+crgp: configuration: limits.mcp_concurrency must be at most 64
 ```
 
 What happens when each limit is reached is listed in [Limits](limits.md).

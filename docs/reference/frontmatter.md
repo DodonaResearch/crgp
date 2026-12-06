@@ -2,7 +2,8 @@
 
 Topic, project, readme and archive files start with a frontmatter block. The
 index and the orchestration file have none. This page gives the exact format,
-every key and the rules for each kind of file.
+every key and the rules for each kind of file. The keys are also published as
+a JSON Schema, [`schema/2026-12-05/frontmatter.schema.json`](../../schema/2026-12-05/frontmatter.schema.json).
 
 ```markdown
 ---
@@ -23,8 +24,10 @@ repos: ["booking-api"]
   `key: <JSON value>`.
 * Keys are lower case letters and underscores.
 * Each key appears once.
-* Lines end with a line feed. A block written with carriage returns is not
-  recognised.
+* Only a line feed ends a line. A file whose first line is `---` followed by
+  a carriage return has no frontmatter block, and a carriage return before
+  the line feed on any later line of the block is an error. A line separator
+  (U+2028) or paragraph separator (U+2029) does not end a line.
 
 Values are JSON, so strings are always in double quotes, lists use square
 brackets and there is no multi-line syntax. Every tool, and every model, reads
@@ -104,6 +107,7 @@ line within the file:
 |---|---|
 | `frontmatter: no frontmatter block` | The file does not start with `---` |
 | `frontmatter: frontmatter block not closed` | No closing `---` line |
+| `frontmatter: line N: a carriage return before the line feed is not allowed in frontmatter` | The block was saved with Windows line endings after its first line |
 | `frontmatter: line N: expected 'key: <json value>'` | A line without `: `, or a key with capitals, digits or other characters |
 | `frontmatter: line N: value for KEY is not a JSON value` | An unquoted string, a trailing comma, single quotes |
 | `frontmatter: line N: duplicate key KEY` | A key given twice |
@@ -128,6 +132,21 @@ error    ops/monitoring.md: frontmatter: line 2: value for title is not a JSON v
 ```
 
 Quote it: `title: "Monitoring"`.
+
+A file saved with Windows line endings throughout fails at the first line:
+
+```text
+error    ops/hosting.md: frontmatter: no frontmatter block
+```
+
+## Hidden characters in values
+
+Values are JSON, so a string can carry a character as an escape, such as
+`"\u200b"` for a zero-width space, that is invisible in the patch. A proposal
+whose frontmatter values hold a control or invisible character, or a line
+break, once their JSON is decoded is flagged
+`frontmatter holds control or invisible characters once its JSON is decoded`,
+so the steward sees it in `crgp review show`.
 
 ## Templates
 
