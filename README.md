@@ -7,6 +7,8 @@ sharing and governing the context from which AI agents work. Across a sample of 
 Research's own infrastructure, a typical task requires approximately 95% fewer context
 tokens than loading everything we hold.
 
+![95% fewer context tokens per task: loading the full collection costs about 87,600 tokens, the heaviest routed task about 7,200 (92% fewer) and the typical routed task about 4,100 (95% fewer)](assets/crgp-token-saving.png)
+
 * **Fewer tokens per task.** A short routing index sends each task to the few files it
   needs. In that sample of 53 context files, even the most context-intensive task
   requires 92% fewer tokens than the full collection. Every route is measured against
