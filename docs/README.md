@@ -77,6 +77,8 @@ and `crgp` under the Apache License, Version 2.0.
 
 The normative specification lives beside these docs, in
 [`specification/2026-12-05/`](../specification/2026-12-05/index.md), with the
-proposal record schema in
-[`schema/2026-12-05/proposal.schema.json`](../schema/2026-12-05/proposal.schema.json).
+proposal record and frontmatter schemas in
+[`schema/2026-12-05/proposal.schema.json`](../schema/2026-12-05/proposal.schema.json)
+and
+[`schema/2026-12-05/frontmatter.schema.json`](../schema/2026-12-05/frontmatter.schema.json).
 These docs describe the protocol as `crgp` 0.1.0 implements it.

@@ -179,7 +179,7 @@ When nothing matches, `route` says so and sends the agent to the table:
 
 ```console
 $ crgp route "buy a domain"
-No topic file matches "buy a domain". Read OPERATIONS.md and its routing table.
+No topic file matches buy a domain. Read OPERATIONS.md and its routing table.
 ```
 
 ## crgp search

@@ -18,6 +18,7 @@ the form `YYYY-MM-DD`. The current version is **2026-12-05**.
 |---|---|
 | The specification | [`specification/2026-12-05/`](../../specification/2026-12-05/index.md) in the repository |
 | The proposal record schema | [`schema/2026-12-05/proposal.schema.json`](../../schema/2026-12-05/proposal.schema.json) |
+| The frontmatter schema | [`schema/2026-12-05/frontmatter.schema.json`](../../schema/2026-12-05/frontmatter.schema.json) |
 | The version `crgp` implements | Printed by `crgp audit` |
 
 ```console

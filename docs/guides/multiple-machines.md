@@ -103,8 +103,8 @@ belongs to a different root, and `crgp` refuses every decision there:
 
 ```console
 $ crgp review reject 20261205-2213
-warning  the state folder /home/alex/copied/.crgp belongs to the context at /home/alex/my-context, not to this one at /home/alex/copied; give each context its own state folder
-crgp review: the state folder /home/alex/copied/.crgp belongs to the context at /home/alex/my-context, not to this one at /home/alex/copied; give each context its own state folder
+warning  the state folder /home/user/copied/.crgp belongs to the context at /home/user/my-context, not to this one at /home/user/copied; give each context its own state folder
+crgp review: the state folder /home/user/copied/.crgp belongs to the context at /home/user/my-context, not to this one at /home/user/copied; give each context its own state folder
 ```
 
 If the state folder sits inside the context (the default, `.crgp`), exclude it
@@ -114,7 +114,7 @@ from synchronisation. Simpler still, put it outside the context on every node:
 state = "~/.local/state/crgp/tablewise"
 ```
 
-**3. Do not edit the context while an apply runs.** That includes a sync
+**3. Do not edit the context while an apply or a recovery runs.** That includes a sync
 arriving mid-apply. Run synchronisation after decisions, never during them.
 
 ## Proposals on several nodes
@@ -127,8 +127,8 @@ on that node, for example over SSH, and the next sync carries the applied
 change everywhere:
 
 ```sh
-ssh buildbox crgp review --root /home/alex/contexts/tablewise
-ssh buildbox crgp review apply 20261205-1410 --root /home/alex/contexts/tablewise
+ssh buildbox crgp review --root /home/user/contexts/tablewise
+ssh buildbox crgp review apply 20261205-1410 --root /home/user/contexts/tablewise
 ```
 
 **Propose on the primary.** Agents on other nodes report needed changes

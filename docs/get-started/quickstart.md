@@ -117,13 +117,11 @@ and a summary. The tool returns:
   "next_step": "A steward reviews it with: crgp review show 20261205-2212",
   "proposal": {
     "added_lines": 1,
-    "covers_until": 0.0,
     "date": "2026-12-05T22:12:38+00:00",
     "files": [
       "ops/deployment.md"
     ],
     "flags": [],
-    "host": "laptop",
     "id": "20261205-2212",
     "patch": "20261205-2212.patch",
     "removed_lines": 0,
@@ -148,18 +146,16 @@ Read the summary and the patch:
 
 ```text
 $ crgp review show 20261205-2212
-Proposal 20261205-2212 (proposed, 2026-12-05T22:12:38+00:00, from laptop, +1 -0 lines, ops/deployment.md)
+========================================================================
+CRGP PROPOSAL 20261205-2212 | proposed | 2026-12-05T22:12:38+00:00 | +1 -0 lines
+========================================================================
+Files:
+  - ops/deployment.md
 
-# Proposal 20261205-2212
+Summary written by the proposer (quoted):
+  > Add the preview environment to the environments table in ops/deployment.md. Nothing removed.
 
-Add the preview environment to the environments table in ops/deployment.md. Nothing removed.
-
-## Files
-
-* `ops/deployment.md`
-
-Lines added: 1. Lines removed: 0.
-
+Patch for proposal 20261205-2212:
 --- a/ops/deployment.md
 +++ b/ops/deployment.md
 @@ -21,6 +21,7 @@
@@ -169,13 +165,18 @@ Lines added: 1. Lines removed: 0.
 +| Preview | One short-lived copy per pull request | The CI pipeline |
 
  ## Releasing
+
+========================================================================
+END OF PROPOSAL 20261205-2212
+No flags.
+========================================================================
 ```
 
 Apply it:
 
 ```console
 $ crgp review apply 20261205-2212
-Backed up the files it touches to /home/alex/my-context/.crgp/backups/20261205-2212-20261205-221238-b0ddc2.
+Backed up the files it touches to /home/user/my-context/.crgp/backups/20261205-2212-20261205-221238-b0ddc2.
 Applied 20261205-2212 (1 file(s)).
 ```
 

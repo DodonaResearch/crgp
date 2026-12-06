@@ -146,8 +146,9 @@ that section findable without loading the file.
   link, is an error. `crgp` never follows a link inside the context.
 * **UTF-8.** A file that is not valid UTF-8 is an error.
 * **Size.** A file over `max_file_bytes` (1 MiB by default) is an error, and a
-  context with more than `max_files` files (10,000 by default) stops being read
-  at that point.
+  context with more than `max_files` files (10,000 by default) in its topics,
+  projects and archive folders stops being read at that point. A context over
+  `max_context_bytes` (64 MiB by default) in all is refused outright.
 * **Links resolve.** Every relative Markdown link must point at something that
   exists. Links to web addresses, absolute paths, `~` paths and same-page
   anchors are not checked.
@@ -157,8 +158,9 @@ that section findable without loading the file.
   its value.
 * **No banned characters.** Each context can ban characters as a house rule,
   with `banned_chars` in `crgp.toml`.
-* **No conflict copies.** A file whose name contains `.conflict-` is an
-  unresolved distribution conflict, and an error until a steward resolves it.
+* **No conflict copies.** A file whose name contains `.conflict-`, in the
+  scope folders or in the context root beside the index, is an unresolved
+  distribution conflict, and an error until a steward resolves it.
 
 ## Links between files
 
@@ -168,7 +170,7 @@ Three kinds of link tie the context together, and `crgp check` enforces each:
 |---|---|
 | Index to topic | Every topic file has at least one row in the routing table |
 | Index to project | Every project file is named in the index, either in backticks by its name without `.md` (`` `booking-api` ``) or in a routing row |
-| Any file to archive | Every archive record is linked from at least one context file |
+| Any file to archive | Every archive record is linked from at least one other context file; a link from the record to itself does not count |
 
 An unrouted topic, an unlisted project or an orphaned archive record is an
 error. Each would be a file no agent could find.

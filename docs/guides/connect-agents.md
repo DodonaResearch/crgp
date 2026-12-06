@@ -20,7 +20,7 @@ and stops it when the session ends.
 Add it for every project with the CLI:
 
 ```sh
-claude mcp add --scope user crgp -- crgp serve --root /home/alex/contexts/tablewise
+claude mcp add --scope user crgp -- crgp serve --root /home/user/contexts/tablewise
 ```
 
 Or for one project only, in the project's `.mcp.json`:
@@ -30,7 +30,7 @@ Or for one project only, in the project's `.mcp.json`:
   "mcpServers": {
     "crgp": {
       "command": "crgp",
-      "args": ["serve", "--root", "/home/alex/contexts/tablewise"]
+      "args": ["serve", "--root", "/home/user/contexts/tablewise"]
     }
   }
 }
@@ -45,7 +45,7 @@ In `~/.codex/config.toml`:
 ```toml
 [mcp_servers.crgp]
 command = "crgp"
-args = ["serve", "--root", "/home/alex/contexts/tablewise"]
+args = ["serve", "--root", "/home/user/contexts/tablewise"]
 ```
 
 Start a new Codex session; the `crgp` tools are available to it.
@@ -60,7 +60,7 @@ them:
   "mcpServers": {
     "crgp": {
       "command": "crgp",
-      "args": ["serve", "--root", "/home/alex/contexts/tablewise"]
+      "args": ["serve", "--root", "/home/user/contexts/tablewise"]
     }
   }
 }
@@ -81,7 +81,7 @@ and the arguments `serve`, `--root` and the context's absolute path.
   `crgp.toml`, then the current folder, which may not be the context.
 * **Make sure the host can find `crgp`.** `cargo install` puts it in
   `~/.cargo/bin`. If the host does not inherit your shell's `PATH`, give the
-  full path as the command, such as `/home/alex/.cargo/bin/crgp`.
+  full path as the command, such as `/home/user/.cargo/bin/crgp`.
 * **Point every host at the same context.** The value of a shared context is
   that every host reads the same text.
 
