@@ -1,0 +1,62 @@
+{
+  "title": "CRGP documentation",
+  "home": "README.md",
+  "sections": [
+    {
+      "title": "Get started",
+      "pages": [
+        { "title": "What is CRGP?", "path": "get-started/what-is-crgp.md" },
+        { "title": "Quickstart", "path": "get-started/quickstart.md" }
+      ]
+    },
+    {
+      "title": "About CRGP",
+      "pages": [
+        { "title": "Architecture", "path": "about/architecture.md" },
+        { "title": "The context", "path": "about/context.md" },
+        { "title": "Routing", "path": "about/routing.md" },
+        { "title": "Amendments", "path": "about/amendments.md" },
+        { "title": "Audit", "path": "about/audit.md" },
+        { "title": "Hosts", "path": "about/hosts.md" },
+        { "title": "Versioning", "path": "about/versioning.md" }
+      ]
+    },
+    {
+      "title": "Use CRGP",
+      "pages": [
+        { "title": "Write a routing index", "path": "guides/write-a-routing-index.md" },
+        { "title": "Write topic files", "path": "guides/write-topic-files.md" },
+        { "title": "Write an orchestration file", "path": "guides/write-an-orchestration-file.md" },
+        { "title": "Project files", "path": "guides/project-files.md" },
+        { "title": "Connect agents", "path": "guides/connect-agents.md" },
+        { "title": "Review amendments", "path": "guides/review-amendments.md" },
+        { "title": "Migrate to CRGP", "path": "guides/migrate.md" },
+        { "title": "Multiple machines", "path": "guides/multiple-machines.md" },
+        { "title": "Shared skills", "path": "guides/shared-skills.md" }
+      ]
+    },
+    {
+      "title": "Reference",
+      "pages": [
+        { "title": "CLI", "path": "reference/cli.md" },
+        { "title": "MCP server", "path": "reference/mcp-server.md" },
+        { "title": "Configuration", "path": "reference/configuration.md" },
+        { "title": "Frontmatter", "path": "reference/frontmatter.md" },
+        { "title": "Proposal record", "path": "reference/proposal-record.md" },
+        { "title": "Limits", "path": "reference/limits.md" }
+      ]
+    },
+    {
+      "title": "Security",
+      "pages": [
+        { "title": "Security", "path": "security/security.md" }
+      ]
+    },
+    {
+      "title": "Examples",
+      "pages": [
+        { "title": "Example context", "path": "examples/README.md" }
+      ]
+    }
+  ]
+}
